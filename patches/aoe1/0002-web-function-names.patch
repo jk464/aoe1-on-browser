@@ -1,0 +1,19 @@
+aoe1: function names in the wasm, so a trap's stack in the
+remote log names sub_XXXXXXXX.
+
+diff --git a/tools/web/web.mk b/tools/web/web.mk
+index f07da9c..4be766c 100644
+--- a/tools/web/web.mk
++++ b/tools/web/web.mk
+@@ -47,7 +47,10 @@ LDFLAGS := -O2 -mtail-call -pthread -sPROXY_TO_PTHREAD -sWASMFS $(PORTS) \
+            -sEXIT_RUNTIME -sMODULARIZE -sEXPORT_NAME=AoE2 -sENVIRONMENT=web,worker \
+            -sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAPU16,HEAP32,HEAPU32,UTF8ToString,ENV \
+            -sEXPORTED_FUNCTIONS=_main,_malloc,_free \
+-           --embed-file $(FONTS)@$(FONTS)
++           --embed-file $(FONTS)@$(FONTS) \
++           --profiling-funcs
++# --profiling-funcs (aoe1-on-browser patches/aoe1/0002): function names kept in the wasm, so a crash's stack in a player's
++# browser (their remote log) names the lifted functions (sub_0051B2D0) instead of wasm-function[1234]
+ 
+ GEN_OBJ := $(patsubst $(GEN)/%.c,$(OBJ)/gen/%.o,$(GEN_SRC))
+ HLE_OBJ := $(patsubst $(PC)/win32hle/%.c,$(OBJ)/hle/%.o,$(HLE_SRC))

@@ -1,0 +1,22 @@
+aoe1: the cinematics are Indeo 4 (iv41; INTROX.AVI Indeo 3, iv32), where aoe2's are Indeo 5. The AVIs are
+transcoded to MPEG-1 at prep (as for aoc); the game only asks the codec manager whether it can play them.
+
+diff --git a/src/linux/mciwnd.c b/src/linux/mciwnd.c
+index e7d24c6..c1450f2 100644
+--- a/src/linux/mciwnd.c
++++ b/src/linux/mciwnd.c
+@@ -217,10 +217,12 @@ static void m_MCIWndCreateA(void) {
+ /* BOOL ICInfo(fccType, fccHandler, ICINFO*): the game asks for 'vidc' 'iv50' (Indeo
+  * Video 5) at start-up and turns its videos off without it (0x5C6B43). The copies
+  * played here are MPEG-1, so the answer is yes for that codec, as an installed
+- * Indeo driver would give it; anything else, no. */
++ * Indeo driver would give it; anything else, no. AoE1's EMPIRESX.EXE asks for 'iv41'
++ * (Indeo 4: its cinematics; Rise of Rome's intro is Indeo 3, 'iv32'), aoe1-on-browser patches/aoe1. */
+ static void m_ICInfo(void) {
+     uint32_t type = A32(0), handler = A32(1) | 0x20202020u, info = A32(2);   /* fourcc, lower-cased */
+-    if (type != 0x63646976u /* vidc */ || handler != 0x30357669u /* iv50 */) RET(0, 3);
++    int indeo = handler == 0x30357669u /* iv50 */ || handler == 0x31347669u /* iv41 */ || handler == 0x32337669u /* iv32 */;
++    if (type != 0x63646976u /* vidc */ || !indeo) RET(0, 3);
+     if (info) MEM32(info + 4) = type, MEM32(info + 8) = A32(1);           /* ICINFO fccType, fccHandler */
+     RET(1, 3);
+ }

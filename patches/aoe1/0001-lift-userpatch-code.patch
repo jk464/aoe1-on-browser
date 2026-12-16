@@ -1,0 +1,488 @@
+aoe1: the lifter changes, first made for The Conquerors with UserPatch 1.5 (hence the UserPatch names in them).
+Its changes are general (code only in executable sections, a recursive code walk, register-jump and cross-section
+entries, re-lifts for unresolved tail targets, fisttp); the addresses in it appear only in comments. EMPIRESX.EXE
+has no UserPatch code, but the plain exe lifts the same way: 7,744 entries, no errors.
+
+diff --git a/tools/lift/lift_image.py b/tools/lift/lift_image.py
+index 3d8f3e4..5c01f07 100644
+--- a/tools/lift/lift_image.py
++++ b/tools/lift/lift_image.py
+@@ -20,9 +20,310 @@ PC = ROOT / "third_party" / "pcrecomp" / "tools"
+ for d in ("lift", "pe", "disasm"):
+     sys.path.insert(0, str(PC / d))
+ 
++import drive32  # noqa: E402
+ from drive32 import lift_image  # noqa: E402
+ 
+ 
++class _ExecEnd(int):
++    """The code end handed to pcrecomp's driver, which tests every address as `code_start <= a < code_end`: one
++    span from the first code section to the end of the last. In the UserPatch 1.5 exe the last code section
++    (`.patch`, 0x7A6000) comes after .rdata/.data/.rsrc, so that span takes in the data sections, and branch
++    targets decoded from data in `.patch` were lifted as code (gigabytes of `add [eax], al` from .data's zeros).
++    Compared with an address, this says whether the address is in an executable section (aoe1-on-browser
++    patches/aoe1/0001); as a number it is still the end of the last one."""
++    def __new__(cls, value, spans):
++        o = int.__new__(cls, value)
++        o.spans = spans
++        return o
++
++    def _code(self, a):
++        return any(lo <= a < hi for lo, hi in self.spans)
++
++    def __gt__(self, a):   # a < end
++        return self._code(a) if type(a) is int else int.__gt__(self, a)
++
++    def __ge__(self, a):   # a <= end
++        return self._code(a) if type(a) is int else int.__ge__(self, a)
++
++    def __lt__(self, a):   # a > end
++        return not self._code(a) if type(a) is int else int.__lt__(self, a)
++
++    def __le__(self, a):   # a >= end
++        return not self._code(a) if type(a) is int else int.__le__(self, a)
++
++    __hash__ = int.__hash__
++
++
++def _exec_sections_only(analyze):
++    def wrapped(img):
++        import pefile
++        info = analyze(img)
++        pe = pefile.PE(img, fast_load=True)
++        base = pe.OPTIONAL_HEADER.ImageBase
++        spans = [(base + s.VirtualAddress, base + s.VirtualAddress + s.Misc_VirtualSize)
++                 for s in pe.sections if s.Characteristics & 0x20000000]
++        info.code_end = _ExecEnd(info.code_end, spans)
++        return info
++    return wrapped
++
++
++drive32.analyze_pe = _exec_sections_only(drive32.analyze_pe)
++
++
++def _with_fisttp(lift_instruction):
++    """`fisttp` (SSE3: store st(0) as an integer, truncating whatever the control word says, then pop).
++
++    pcrecomp lifts it to nothing. UserPatch 1.5 replaces the CRT's `_ftol` (0x6139E4) with
++    `sub esp, 8; fisttp qword [esp]; pop eax; pop edx; ret`, so every float-to-int conversion in
++    the game returned stack garbage and left the FPU stack one deeper: starting a game indexed the
++    tech table with a "tech -1.0" effect and read far outside it. Out of range or NaN stores the
++    integer indefinite (the lowest value of the size), as x87 does."""
++    def wrapped(self, insn):
++        from capstone.x86 import X86_OP_MEM
++        ops = insn.operands
++        if insn.mnemonic != "fisttp" or not ops or ops[0].type != X86_OP_MEM:
++            return lift_instruction(self, insn)
++        addr = self._fmt_mem_addr(ops[0].mem)
++        comment = f"/* 0x{insn.address:08X}: {insn.mnemonic} {insn.op_str} */"
++        size = ops[0].size
++        bits, store = {2: (16, "MEM16({a}) = (uint16_t)(int16_t)_t;"),
++                       4: (32, "MEM32({a}) = (uint32_t)(int32_t)_t;"),
++                       8: (64, "MEM64({a}) = (uint64_t)_t;")}[size]
++        lim = float(2 ** (bits - 1))
++        return [f"{{ double _v = fp_pop(); int64_t _t = (_v > -{lim!r} - 1.0 && _v < {lim!r}) "
++                f"? (int64_t)_v : (int64_t)(-{lim!r}); {store.format(a=addr)} }} {comment}"]
++    return wrapped
++
++
++import lift32  # noqa: E402
++
++
++# Return addresses UserPatch's hooks compare a stack slot against (aoe1-on-browser patches/aoe1/0001). Filled by
++# main() before lifting; a call that returns to one pushes it instead of pcrecomp's dummy 0xDEAD0000.
++REAL_RETURNS: set = set()
++
++
++def userpatch_return_checks(exe: str) -> set[int]:
++    """Return addresses UserPatch checks for: `cmp [esp + N], 0x4FC109` and the like, in its own sections.
++
++    UserPatch tells callers apart by the return address on the stack: 0x7E3B90 sets player slot 1 to
++    human only when called on the way from 0x4FC104 `call 0x503CC0` (`[esp + 0x24] == 0x4FC109`). A lifted
++    call pushes a dummy, so slot 1 stayed empty, the player ids were shifted, and the game showed Gaia
++    (no units, no resources). Every 4-byte value in UserPatch's sections that is the operand of a cmp/
++    sub/xor/test and is the address right after a call in .text counts (22 in UserPatch 1.5)."""
++    import struct
++
++    import pefile
++    from capstone import Cs, CS_ARCH_X86, CS_MODE_32
++    from capstone.x86 import X86_OP_IMM
++    pe = pefile.PE(exe, fast_load=True)
++    base = pe.OPTIONAL_HEADER.ImageBase
++    mem = pe.get_memory_mapped_image()
++    md = Cs(CS_ARCH_X86, CS_MODE_32)
++    md.detail = True
++    text = [(base + x.VirtualAddress, base + x.VirtualAddress + x.Misc_VirtualSize) for x in pe.sections
++            if x.Name.rstrip(b"\0") == b".text"]
++    ours = [(base + x.VirtualAddress, base + x.VirtualAddress + min(x.Misc_VirtualSize, x.SizeOfRawData))
++            for x in pe.sections if x.Characteristics & 0x20000000 and x.Name.rstrip(b"\0") not in (b".text", b"THIS_COD")]
++
++    def after_call(t):
++        for n in (2, 3, 5, 6, 7):
++            i = next(md.disasm(bytes(mem[t - n - base:t - base]), t - n), None)
++            if i and i.size == n and i.mnemonic == "call":
++                return True
++        return False
++    out = set()
++    for lo, hi in ours:
++        for p in range(lo, hi - 4):
++            t = struct.unpack_from("<I", mem, p - base)[0]
++            if not any(a <= t < b for a, b in text) or t in out:
++                continue
++            for back in range(1, 9):
++                i = next(md.disasm(bytes(mem[p - back - base:p - back - base + 16]), p - back), None)
++                if (i and i.address + i.size == p + 4 and i.mnemonic in ("cmp", "sub", "xor", "test")
++                        and any(o.type == X86_OP_IMM and (o.imm & 0xFFFFFFFF) == t for o in i.operands)
++                        and after_call(t)):
++                    out.add(t)
++                    break
++    return out
++
++
++def _with_real_returns(lift_instruction):
++    def wrapped(self, insn):
++        lines = lift_instruction(self, insn)
++        if insn.mnemonic == "call" and insn.address + insn.size in REAL_RETURNS:
++            ra = insn.address + insn.size
++            lines = ['#pragma push_macro("RECOMP_RETADDR")', "#undef RECOMP_RETADDR",
++                     f"#define RECOMP_RETADDR 0x{ra:08X}u  /* checked by UserPatch */",
++                     *lines, '#pragma pop_macro("RECOMP_RETADDR")']
++        return lines
++    return wrapped
++
++
++lift32.Lifter._lift_instruction = _with_real_returns(lift32.Lifter._lift_instruction)
++
++
++# `push <return address>; jmp <function>` sites (aoe1-on-browser patches/aoe1/0001): jmp VA -> (return address, target).
++PUSH_CALLS: dict = {}
++
++
++def push_jmp_calls(exe: str, entries: set) -> dict:
++    """UserPatch's calls written as `push 0x5222D0; jmp 0x7C1B70` (a call that returns somewhere chosen).
++
++    pcrecomp lifts the jmp as a tail call: when 0x7C1B70 returned, so did the lifted 0x522200, without its
++    epilogue and 32 bytes of frame lower, and its caller's saved registers came back as garbage (a crash
++    drawing the game screen). Each becomes a call through the dispatcher, with no return address of its
++    own (the guest's push is it), and a jump to the address pushed: a label in the same body, or else a
++    tail jump to its entry. UserPatch's own code does it too (0x7C087E `push 0x5223C2; jmp 0x4DB740`).
++    Only to a function's start: the way back from a hook into game code, re-running the prologue's
++    displaced `push` (`push 0x49E920; jmp 0x4A4E15`), is no call."""
++    import pefile
++    pe = pefile.PE(exe, fast_load=True)
++    base = pe.OPTIONAL_HEADER.ImageBase
++    mem = pe.get_memory_mapped_image()
++    code = [(base + x.VirtualAddress, base + x.VirtualAddress + x.Misc_VirtualSize)
++            for x in pe.sections if x.Characteristics & 0x20000000]
++    inc = lambda a: any(lo <= a < hi for lo, hi in code)  # noqa: E731
++    text = [(base + x.VirtualAddress, base + x.VirtualAddress + x.Misc_VirtualSize)
++            for x in pe.sections if x.Name.rstrip(b"\0") in (b".text", b"THIS_COD")]
++    in_text = lambda a: any(lo <= a < hi for lo, hi in text)  # noqa: E731
++
++    def after_hook(t):
++        # the way back from a hook: UserPatch's `jmp` into its own code sits just before (0x4A4E10 jmp
++        # 0x7A6580; back at 0x4A4E15 after re-running the prologue's `push 0x49E920`)
++        for k in range(5, 9):
++            if mem[t - k - base] == 0xE9:
++                d = (t - k + 5 + int.from_bytes(mem[t - k + 1 - base:t - k + 5 - base], "little", signed=True)) & 0xFFFFFFFF
++                if inc(d) and not in_text(d):
++                    return True
++        return False
++    out = {}
++    for lo, hi in code:
++        for p in range(lo, min(hi, base + len(mem)) - 10):
++            if mem[p - base] != 0x68 or mem[p + 5 - base] != 0xE9:
++                continue
++            ra = int.from_bytes(mem[p + 1 - base:p + 5 - base], "little")
++            t = (p + 10 + int.from_bytes(mem[p + 6 - base:p + 10 - base], "little", signed=True)) & 0xFFFFFFFF
++            # a call goes to a function's start; a hook's way back into the middle of game code with an
++            # argument pushed for it (`push 0x520A00; jmp 0x520CE2`) is no call
++            if inc(ra) and inc(t) and (t in entries or not in_text(t)) and not after_hook(t):
++                out[p + 5] = (ra, t)
++    return out
++
++
++def _with_push_calls(lift_instruction):
++    def wrapped(self, insn):
++        if insn.mnemonic == "jmp" and insn.address in PUSH_CALLS:
++            ra, t = PUSH_CALLS[insn.address]
++            return [f"{{ uint32_t _caller = g_cur_func; recomp_func_t _fn = RECOMP_RESOLVE_SITE(0x{t:08X}u); "
++                    f"RECOMP_FLAGS_OUT(); RECOMP_REGS_OUT(); _fn(); RECOMP_REGS_IN(); g_cur_func = _caller; }} "
++                    f"/* 0x{insn.address:08X}: jmp 0x{t:x}, a call returning to 0x{ra:x} */",
++                    "RECOMP_FLAGS_IN();", f"goto L_{ra:08X};"]
++        return lift_instruction(self, insn)
++    return wrapped
++
++
++lift32.Lifter._lift_instruction = _with_push_calls(lift32.Lifter._lift_instruction)
++
++
++lift32.Lifter._lift_instruction = _with_fisttp(lift32.Lifter._lift_instruction)
++
++
++def padding_as_nops(exe: str, starts, out: str) -> str:
++    """A copy of the exe for the lifter to decode, with UserPatch's padding as NOPs (aoe1-on-browser patches/aoe1/0001).
++
++    UserPatch's `.patch` section is code fragments separated by runs of zero bytes, each fragment ending
++    in a `jmp` back into .text (or a ret). pcrecomp walks a body linearly, through the padding: zeros
++    decode as two-byte `add [eax], al`, so an odd run puts the walk out of step with the next fragment
++    (0x7EBDFF `add al, ch` where 0x7EBE00 is `call 0x553630`), and an alias entry there finds no label
++    and runs the wrong instructions. As one-byte NOPs the padding keeps the walk in step (and does
++    nothing if reached).
++
++    What is padding is found by following the code, not by a linear walk: from every known entry,
++    in every code section (UserPatch's fragments are reached by jumps from .text), decode along
++    fall-through and direct jump/call targets, stopping at ret, jmp, `00 00` or bytes that
++    do not decode, and mark every byte of every instruction reached. Only runs of two or more zeros that
++    no reached instruction covers are changed, and not the ones an instruction runs into when the
++    stretch of code before them is decoded from its start (functions only reached through pointers). A linear walk loses step between entries and also took
++    the zeros inside instructions: `ret 0x10` (C2 10 00) became `ret 0x9010` and threw the stack away.
++    Code sections other than .text and THIS_COD only, and only in this copy: the game runs the exe as it is."""
++    import pefile
++    from capstone import Cs, CS_ARCH_X86, CS_MODE_32
++    from capstone import x86_const as X
++    pe = pefile.PE(exe)
++    data = bytearray(open(exe, "rb").read())
++    md = Cs(CS_ARCH_X86, CS_MODE_32)
++    md.detail = True
++    base = pe.OPTIONAL_HEADER.ImageBase
++    spans, code = [], []                         # (lo, hi, raw): sections to clean; all code sections, walked
++    for s in pe.sections:
++        name = s.Name.rstrip(b"\0").decode(errors="replace")
++        if not s.Characteristics & 0x20000000 or not s.SizeOfRawData:
++            continue
++        lo = base + s.VirtualAddress
++        sp = (lo, lo + min(s.SizeOfRawData, s.Misc_VirtualSize), s.PointerToRawData)
++        code.append(sp)
++        if name not in (".text", "THIS_COD"):
++            spans.append(sp)
++
++    def span_of(va):
++        for sp in code:
++            if sp[0] <= va < sp[1]:
++                return sp
++        return None
++
++    covered, seen = set(), set()
++    work = [a for a in starts if span_of(a)]
++    while work:
++        a = work.pop()
++        while a not in seen:
++            sp = span_of(a)
++            if sp is None:
++                break
++            lo, hi, raw = sp
++            if a + 1 < hi and data[raw + a - lo] == 0 and data[raw + a + 1 - lo] == 0:
++                break                            # padding, not code
++            ins = next(md.disasm(bytes(data[raw + a - lo:raw + min(a + 16, hi) - lo]), a), None)
++            if ins is None:
++                break
++            seen.add(a)
++            covered.update(range(a, a + ins.size))
++            if ins.group(X.X86_GRP_JUMP) or ins.group(X.X86_GRP_CALL):
++                op = ins.operands[0] if ins.operands else None
++                if op is not None and op.type == X.X86_OP_IMM and span_of(op.imm):
++                    work.append(op.imm)
++            if ins.group(X.X86_GRP_RET) or ins.mnemonic in ("jmp", "ljmp", "int3", "hlt"):
++                break
++            a += ins.size
++
++    orig = bytes(data)
++    changed = 0
++    for lo, hi, raw in spans:
++        a = frag = lo                            # frag: where the current run of code began
++        while a < hi:
++            if data[raw + a - lo] != 0 or a in covered:
++                a += 1
++                continue
++            d = frag                             # decode the fragment straight through up to this zero
++            while d < a:
++                ins = next(md.disasm(orig[raw + d - lo:raw + min(d + 16, hi) - lo], d), None)
++                d += ins.size if ins else 1
++            if d > a:                            # the zero is part of an instruction (`ret 0x10` = C2 10 00)
++                a = d
++                continue
++            e = a
++            while e < hi and data[raw + e - lo] == 0 and e not in covered:
++                e += 1
++            if e - a >= 2:
++                data[raw + a - lo:raw + e - lo] = b"\x90" * (e - a)
++                changed += e - a
++                frag = e
++            a = e
++    open(out, "wb").write(data)
++    print(f"[*] lift copy: {changed} padding bytes as NOPs", flush=True)
++    return out
++
++
+ def data_pointer_seeds(exe: str, funcs: list) -> list[int]:
+     """Aligned dwords in data sections that point into code no catalogued function owns.
+ 
+@@ -83,9 +384,85 @@ def data_pointer_seeds(exe: str, funcs: list) -> list[int]:
+             for op in ins.operands:
+                 if op.type == X.X86_OP_IMM and wanted(op.imm & 0xFFFFFFFF):
+                     seeds.add(op.imm & 0xFFFFFFFF)
++    # Direct jumps and calls from one code section into another (aoe1-on-browser patches/aoe1/0001). UserPatch
++    # hooks the game by patching `jmp`/`jcc` into .text that land in its own `.patch` section, and back. A
++    # target inside a body that a linear walk decoded out of step (UserPatch keeps data between its code
++    # fragments: 0x5E6600 `ja 0x7EB650`, inside sub_007EB630's bytes) is no instruction boundary there, so
++    # it got no entry and the jump died as an unresolved ITAIL. Each becomes an entry of its own.
++    def section_of(a):
++        for k, (lo, hi) in enumerate(code):
++            if lo <= a < hi:
++                return k
++        return -1
++    # A sweep of each code section and of each Ghidra body from its own start (aligned where Ghidra walked).
++    for lo, hi in list(code) + [(lo, hi + 1) for lo, hi in bodies]:
++        for ins in md.disasm(bytes(mem[lo - base:hi - base]), lo):
++            if not ins.id or not ins.mnemonic.startswith(("j", "call")) or len(ins.operands) != 1:
++                continue
++            op = ins.operands[0]
++            if op.type != X.X86_OP_IMM:
++                continue
++            t = op.imm & 0xFFFFFFFF
++            # only from code Ghidra walked: a linear sweep through .patch also decodes its data
++            if wanted(t) and section_of(t) != section_of(ins.address) and (ins.address in entries or inside(ins.address)):
++                seeds.add(t)
++    # Also found by following the code from every known entry (Ghidra's and the seeds above): a sweep of
++    # .text loses step on its switch tables, and one of .patch decodes its data. Some
++    # hooks sit in code only a seed reaches (0x45EE10, stored in a vtable: `push -1; jmp 0x7C6B50`).
++    md.skipdata = False
++    text_like = set()
++    for sec in pe.sections:
++        if sec.Name.rstrip(b"\0").decode(errors="replace") in (".text", "THIS_COD"):
++            text_like |= set(range(base + sec.VirtualAddress, base + sec.VirtualAddress + sec.Misc_VirtualSize))
++    seen, work = set(), sorted(entries | seeds)
++    while work:
++        a = work.pop()
++        while a not in seen and section_of(a) >= 0:
++            seen.add(a)
++            ins = next(md.disasm(bytes(mem[a - base:a - base + 16]), a), None)
++            if ins is None or ins.bytes == b"\0\0":
++                break
++            if ins.mnemonic.startswith(("j", "call", "loop")) and len(ins.operands) == 1 \
++                    and ins.operands[0].type == X.X86_OP_IMM:
++                t = ins.operands[0].imm & 0xFFFFFFFF
++                if section_of(t) >= 0:
++                    work.append(t)
++                    # into UserPatch's sections only: the way back into .text is a label in the game's own
++                    # function, and a walk from a seed that is really data decodes junk that "jumps" into
++                    # .text mid-instruction, and an entry there cuts the real body short (0x49B244)
++                    if wanted(t) and section_of(t) != section_of(a) and t not in text_like:
++                        seeds.add(t)
++            if ins.mnemonic in ("ret", "jmp", "ljmp", "int3", "hlt") or ins.mnemonic.startswith("ret"):
++                break
++            a += ins.size
++    md.skipdata = True
++    # Targets Ghidra resolved for a jump through a register (aoe1-on-browser patches/aoe1/0001). pcrecomp lifts
++    # what it reaches, and nothing reaches these: UserPatch turned 0x49B120's `jmp [eax*4 + 0x49B304]`
++    # into `jmp ebp` loaded from its own table, so the switch's arms were never lifted (ITAIL 0x49B250).
++    for f in funcs:
++        for j in f.get("ijmps", []):
++            if "[" not in j["op"]:
++                seeds.update(t for t in (int(r, 16) for r in j.get("refs", [])) if wanted(t))
+     resolved = {int(j["at"], 16) for f in funcs for j in f.get("ijmps", []) if j.get("refs")}
+     seeds |= dispatch_table_targets(md, mem, base, code, wanted, owned=lambda a: a in resolved)
+-    return sorted(seeds)
++    # A seed inside a Ghidra body must start one of its instructions (aoe1-on-browser patches/aoe1/0001).
++    # UserPatch rewrote code and left the old tables pointing at it: 1.0c's switch table at 0x49B304 sends
++    # 0x49B244, the middle of UserPatch's `cmp eax, 0x248`. As an entry, each split the real function, whose
++    # `jmp ebp` then found none of its own cases.
++    boundaries = {}
++    def on_boundary(a):
++        i = bisect.bisect_right(starts, a) - 1
++        lo, hi = bodies[i]
++        if (lo, hi) not in boundaries:
++            b, d = set(), lo
++            for ins in md.disasm(bytes(mem[lo - base:hi + 1 - base]), lo):
++                b.add(ins.address)
++            boundaries[(lo, hi)] = b
++        return a in boundaries[(lo, hi)]
++    dropped = {a for a in seeds if inside(a) and not on_boundary(a)}
++    if dropped:
++        print(f"[*] seeds: {len(dropped)} dropped, mid-instruction in a Ghidra body", flush=True)
++    return sorted(seeds - dropped)
+ 
+ 
+ def dispatch_table_targets(md, mem, base, code, wanted, owned=lambda a: False) -> set[int]:
+@@ -148,6 +525,55 @@ def apply_overrides(gen: Path, listing: Path) -> None:
+         print(f"override {name}: {'renamed to ' + name + '_lifted' if hit else 'NOT FOUND in the lift'}")
+ 
+ 
++def unresolved_jump_targets(gen: Path, entries: set, exe: str, funcs: list) -> set[int]:
++    """Constant targets of `RECOMP_ITAIL(0x...)` in the lift that no entry answers (aoe1-on-browser patches/aoe1/0001).
++
++    pcrecomp follows a body's branches only so far (EXTENT_REACH), so a jump from code its later rounds
++    found into UserPatch's section, megabytes on (0x459EA0 `jmp 0x7C0000`, selecting a building), is
++    left to the dispatcher, which has no entry for it. Only targets that start an instruction count: on
++    one of a Ghidra body's own boundaries, or elsewhere on the decode from the start of its fragment
++    (after zero padding, or from the nearest entry before it). Junk decoded from data jumps anywhere."""
++    import bisect
++    import re
++
++    import pefile
++    from capstone import Cs, CS_ARCH_X86, CS_MODE_32
++    pe = pefile.PE(exe, fast_load=True)
++    base = pe.OPTIONAL_HEADER.ImageBase
++    mem = pe.get_memory_mapped_image()
++    code = [(base + x.VirtualAddress, base + x.VirtualAddress + x.Misc_VirtualSize)
++            for x in pe.sections if x.Characteristics & 0x20000000]
++    md = Cs(CS_ARCH_X86, CS_MODE_32)
++    bodies = sorted((int(lo, 16), int(hi, 16)) for f in funcs for lo, hi in f["ranges"])
++    bstarts = [lo for lo, _ in bodies]
++    known = sorted(entries)
++    found = set()
++    for c in gen.glob("recomp_*.c"):
++        found.update(int(h, 16) for h in re.findall(r"RECOMP_ITAIL\(0x([0-9A-F]{8})u\)", c.read_text()))
++    out = set()
++    for t in sorted(found - set(entries)):
++        span = next(((lo, hi) for lo, hi in code if lo <= t < hi), None)
++        if span is None:
++            continue
++        i = bisect.bisect_right(bstarts, t) - 1
++        if i >= 0 and bodies[i][0] <= t <= bodies[i][1]:
++            frm = bodies[i][0]
++        else:
++            frm = t                              # back to the start of this fragment: after 2+ zeros
++            while frm > span[0] and not (mem[frm - 1 - base] == 0 and mem[frm - 2 - base] == 0):
++                frm -= 1
++            k = bisect.bisect_right(known, t) - 1
++            if k >= 0 and known[k] > frm:
++                frm = known[k]
++        d = frm
++        while d < t:
++            ins = next(md.disasm(bytes(mem[d - base:d - base + 16]), d), None)
++            d += ins.size if ins else 1
++        if d == t:
++            out.add(t)
++    return out
++
++
+ def main():
+     ap = argparse.ArgumentParser()
+     ap.add_argument("exe")
+@@ -168,8 +594,23 @@ def main():
+     catf = Path(a.out).with_suffix(".catalog.json")
+     catf.write_text(json.dumps(cat))
+     seeds = [] if (a.only or a.no_data_seeds) else data_pointer_seeds(a.exe, funcs)
++    REAL_RETURNS.update(userpatch_return_checks(a.exe))
++    PUSH_CALLS.update(push_jmp_calls(a.exe, {int(f["entry"], 16) for f in funcs}))
++    print(f"[*] push/jmp calls: {len(PUSH_CALLS)}", flush=True)
++    # where each comes back to is an entry too: often in another function's body (0x7C087E pushes 0x5223C2)
++    seeds = sorted(set(seeds) | {ra for ra, _ in PUSH_CALLS.values()} | {t for _, t in PUSH_CALLS.values()})
++    print(f"[*] real return addresses at {len(REAL_RETURNS)} call sites", flush=True)
+     t = time.time()
+-    stats, entries = lift_image(a.exe, str(catf), a.out, seeds=seeds, log=lambda *x: print(*x, flush=True))
++    for _round in range(4):                      # again with the jump targets the lift left unanswered
++        starts = {int(f["entry"], 16) for f in funcs} | set(seeds)
++        lift_exe = padding_as_nops(a.exe, starts, str(Path(a.out).with_suffix(".lift.exe")))
++        stats, entries = lift_image(lift_exe, str(catf), a.out, seeds=seeds, log=lambda *x: print(*x, flush=True))
++        more = set() if (a.only or a.no_data_seeds) else unresolved_jump_targets(Path(a.out), set(entries), a.exe, funcs)
++        more -= set(seeds)
++        if not more:
++            break
++        print(f"[*] lift again: {len(more)} jump targets had no entry", flush=True)
++        seeds = sorted(set(seeds) | more)
+     stats["data_seeds"] = len(seeds)
+     # lift_image leaves the header and the dispatch table to the caller (one table may span
+     # several modules); with one module we write both here, in generate.py's format.

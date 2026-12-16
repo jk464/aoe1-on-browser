@@ -1,0 +1,27 @@
+aoe1: the computer players get their build lists (aoe1-on-browser, 2026-12-15).
+The game picks a build list ("data2\Persia Priests.ai") by LoadString with ids 0x26930 + n (158000 + n), and Windows
+looks only at the low word of an id: the names are at 26928 + n in language*.dll. win32hle looked for the whole id,
+found nothing, and every computer player started without a build list: three villagers, Stone Age, for the whole game.
+pcrecomp 0016, for upstream, applied to win32hle's copy by native.mk and web.mk.
+
+diff --git a/patches/pcrecomp/0016-win32hle-loadstring-low-word.patch b/patches/pcrecomp/0016-win32hle-loadstring-low-word.patch
+new file mode 100644
+index 0000000..fcaa866
+--- /dev/null
++++ b/patches/pcrecomp/0016-win32hle-loadstring-low-word.patch
+@@ -0,0 +1,15 @@
++--- a/runtime/win32hle/module.c
+++++ b/runtime/win32hle/module.c
++@@ -265,8 +265,11 @@
++ static void k_SizeofResource(void) { uint32_t n = 0; hle_resource_data(A32(0), A32(1), &n); RET(n, 2); }
++ 
++ /* LoadStringA(hInstance, id, buf, n): string tables are blocks of 16 counted
++- * UTF-16 strings, block id/16 + 1. */
+++ * UTF-16 strings, block id/16 + 1. Only the id's low word counts, as in Windows
+++ * (and Wine): Age of Empires asks for its AI's build lists at 158000 + n and
+++ * they are at 26928 + n. */
++ int hle_load_string(uint32_t hmod, uint32_t id, char *buf, int n) {
+++    id &= 0xFFFFu;
++     uint32_t r = hle_find_resource(hmod, id / 16 + 1, 6);
++     uint32_t size = 0, p = r ? hle_resource_data(hmod, r, &size) : 0;
++     if (!p || !buf || n <= 0) { if (buf && n > 0) buf[0] = 0; return 0; }

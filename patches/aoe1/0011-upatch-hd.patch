@@ -1,0 +1,454 @@
+aoe1: UPatch HD's widescreen, from the player's own copy (aoe1-on-browser)
+
+UPatch HD (unofficial patch for The Rise of Rome) draws the game at one of 13 sizes up to 2560x1440 with
+interfaces for each. Nothing of it is in aoe1-on-browser: setup.sh (upatch_aoe1, docker/aoe1-upatch.sh) applies the
+player's UPatch_HD zip to their install and makes EMPIRESX.UPM, UPatch's EMPIRESX.EXE for the chosen size with
+its up.dll merged in (docker/aoe1-upatch-merge.py). The build lifts that. Here:
+
+- src/linux/upatch.c: UPatch's registry (Ver 12004, ResNum from upatch.ini, options off, no windowed mode, and
+  EXE Path "C:" as up.dll compares it by length), and the imports up.dll needs that win32hle lacks:
+  GetFileAttributesExA (its file-size checks), DisableThreadLibraryCalls, CryptoAPI MD5 (its integrity check).
+  And screenshots/, which up.dll requires: empty in the install, so the page's manifest never brings it.
+- main.c: boots EMPIRESX.UPM when present, but names the module C:\EMPIRESX.EXE: up.dll hashes the running exe
+  and accepts only UPatch's own builds, which is what EMPIRESX.EXE beside it is.
+- The inflate override (0004) at either address: 0x527E2B in the Gold Edition's exe, 0x525B0B in UPatch's.
+  overrides.txt takes sig=<bytes>, renamed only where they match; the host's two names are weak.
+- page.js checks EMPIRESX.UPM against the build when the install has one. And a cached install follows files
+  changed on the server at the same size (UPatch's AI scripts, scenarios): serve.py's manifest gives each file's
+  mtime, the page refetches what is newer than its copy (0009 compared sizes only).
+
+diff --git a/src/linux/aoc_inflate.c b/src/linux/aoc_inflate.c
+index 3a5fe7c..3992488 100644
+--- a/src/linux/aoc_inflate.c
++++ b/src/linux/aoc_inflate.c
+@@ -48,7 +48,14 @@ static int stream_for(uint32_t state) {
+     return -1;
+ }
+ 
+-void sub_00527E2B(void) {
++/* Its address: 0x527E2B in the Gold Edition's EMPIRESX.EXE, 0x525B0B in UPatch HD's (aoe1-on-browser patches/aoe1/0011).
++ * The lift renames only the one whose bytes are the inflate's (overrides.txt sig=), so both are weak here: at the
++ * other address the exe may have a function of its own, and the lifted one (strong) is then what links. */
++static void inflate_step(void);
++__attribute__((weak)) void sub_00527E2B(void) { inflate_step(); }
++__attribute__((weak)) void sub_00525B0B(void) { inflate_step(); }
++
++static void inflate_step(void) {
+     uint32_t sp = g_esp;                                      /* [ret][in][in_off][&in_len][out][out_off][&out_len][state][flag] */
+     uint32_t in = MEM32(sp + 4), in_off = MEM32(sp + 8), p_in = MEM32(sp + 12);
+     uint32_t out = MEM32(sp + 16), out_off = MEM32(sp + 20), p_out = MEM32(sp + 24);
+diff --git a/src/linux/main.c b/src/linux/main.c
+index 089d973..0d64f38 100644
+--- a/src/linux/main.c
++++ b/src/linux/main.c
+@@ -31,6 +31,8 @@ void mciwnd_register(void);        /* mciwnd.c: the AVI cinematics */
+ void cdaudio_register(const char *root);   /* cdaudio.c: the disc's music tracks */
+ void dplay_net_install(void);      /* src/net/dplay_net.c: multiplayer over the relay */
+ void ddraw_debug_register(void);   /* ddraw_debug.c: AOE2_TRACE_BLT / AOE2_DUMP_SURFACES */
++void upatch_register(void);        /* upatch.c: UPatch HD's up.dll (aoe1-on-browser patches/aoe1/0011) */
++int  upatch_seed_registry(const char *root);
+ void widescreen_init(void);        /* widescreen.c: AOE2_RESOLUTION=WxH custom mode */
+ int  widescreen_base_width(void);
+ 
+@@ -106,6 +108,7 @@ int main(int argc, char **argv) {
+     aoc_shims_register();           /* first: same-named shims registered earlier win */
+     mciwnd_register();              /* before win32_gaps' MCIWndCreateA */
+     cdaudio_register(root);         /* before win32_gaps' mciSendCommandA */
++    upatch_register();              /* before win32_gaps: up.dll's CryptoAPI and GetFileAttributesExA */
+     dplay_stub_register();
+     ddraw_debug_register();
+     /* The Gold Edition disc image's contents, mounted as D: (cdrom.c) */
+@@ -128,6 +131,11 @@ int main(int argc, char **argv) {
+     hle_reg_load(reg_path);
+     widescreen_init();
+     seed_registry(have_disc, first_reg);
++    /* UPatch HD, when the player's setup put it in: the image is EMPIRESX.UPM (UPatch's exe with up.dll inside),
++     * named EMPIRESX.EXE, the file beside it that up.dll hashes (upatch.c). */
++    char image[PATH_MAX + 32];
++    snprintf(image, sizeof image, "%s", exe);
++    if (upatch_seed_registry(root)) snprintf(image, sizeof image, "%s/EMPIRESX.UPM", root);
+     /* The SDL window DirectDraw presents into (pcrecomp screen.c). AOE2_HEADLESS=1: none. */
+     const char *hl = getenv("AOE2_HEADLESS");
+     if (hle_screen_open("Age of Empires: The Rise of Rome", 0, hl && !strcmp(hl, "1")) != 0)
+@@ -143,9 +151,10 @@ int main(int argc, char **argv) {
+     const char *args = getenv("AOE2_ARGS");
+     snprintf(cmdline, sizeof cmdline, "\"C:\\EMPIRESX.EXE\"%s%s", (args && *args) ? " " : "", args ? args : "");
+     hle_set_command_line(cmdline);
+-    if (recomp_host_boot_permissive(exe) != 0) {
+-        fprintf(stderr, "boot failed: %s\n", exe);
++    if (recomp_host_boot_permissive(image) != 0) {
++        fprintf(stderr, "boot failed: %s\n", image);
+         return 70;
+     }
++    hle_set_module_path(exe);       /* GetModuleFileNameA: C:\EMPIRESX.EXE, whichever image runs */
+     return (int)recomp_host_run();
+ }
+diff --git a/src/linux/upatch.c b/src/linux/upatch.c
+new file mode 100644
+index 0000000..9c46f3f
+--- /dev/null
++++ b/src/linux/upatch.c
+@@ -0,0 +1,198 @@
++/*
++ * upatch.c: what UPatch HD's up.dll needs from the host (aoe1-on-browser patches/aoe1/0011).
++ *
++ * UPatch HD (unofficial, for The Rise of Rome) is the player's own: aoe1-on-browser's setup puts it into the install
++ * from their zip and makes EMPIRESX.UPM, UPatch's EMPIRESX.EXE with its up.dll inside it (code, data, imports, and a
++ * start that runs up.dll's DllMain first), which is what this build lifted. Beside it EMPIRESX.EXE stays UPatch's
++ * own: up.dll checks that the running exe is <EXE Path>\EMPIRESX.EXE and that its MD5 is one of UPatch's builds, so
++ * the host names the image EMPIRESX.EXE (main.c) and the hash is of that file.
++ *
++ * Here:
++ *   - the registry UPatch's installer and settings program write (HKLM ...\Age of Empires Expansion\1.1): Ver (its
++ *     version, 1.2 R4), ResNum (which of its 13 resolutions: upatch.ini, written with the exe it names), the options
++ *     off, Wnd 0 (no wndmode.dll, its windowed mode);
++ *   - the imports up.dll uses that win32hle has not: GetFileAttributesExA (its file-size checks),
++ *     DisableThreadLibraryCalls, and the CryptoAPI calls of its MD5 check (PROV_RSA_FULL, CALG_MD5 only).
++ */
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "win32hle.h"
++
++#define HKLM 0x80000002u
++#define UP_KEY "Software\\Microsoft\\Microsoft Games\\Age of Empires Expansion\\1.1"
++#define ROR_KEY "Software\\Microsoft\\Microsoft Games\\Age of Empires Expansion\\1.0"
++#define UP_VER 12004u                 /* 1.2 Release 4: up.dll refuses to start with another */
++
++/* ---- MD5 (RFC 1321) ---- */
++typedef struct { uint32_t a, b, c, d; uint64_t len; uint8_t buf[64]; } md5_ctx;
++static const uint32_t K[64] = {
++    0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,
++    0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
++    0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
++    0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,
++    0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,
++    0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
++    0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,
++    0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391 };
++static const uint8_t S[64] = { 7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22, 5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
++                               4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23, 6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21 };
++static void md5_block(md5_ctx *c, const uint8_t *p) {
++    uint32_t m[16], a = c->a, b = c->b, cc = c->c, d = c->d;
++    for (int i = 0; i < 16; i++) m[i] = p[4*i] | p[4*i+1] << 8 | p[4*i+2] << 16 | (uint32_t)p[4*i+3] << 24;
++    for (int i = 0; i < 64; i++) {
++        uint32_t f; int g;
++        if (i < 16)      f = (b & cc) | (~b & d), g = i;
++        else if (i < 32) f = (d & b) | (~d & cc), g = (5*i + 1) & 15;
++        else if (i < 48) f = b ^ cc ^ d,          g = (3*i + 5) & 15;
++        else             f = cc ^ (b | ~d),       g = (7*i) & 15;
++        uint32_t t = d; d = cc; cc = b;
++        uint32_t x = a + f + K[i] + m[g];
++        b += (x << S[i]) | (x >> (32 - S[i]));
++        a = t;
++    }
++    c->a += a, c->b += b, c->c += cc, c->d += d;
++}
++static void md5_init(md5_ctx *c) { memset(c, 0, sizeof *c); c->a = 0x67452301, c->b = 0xefcdab89, c->c = 0x98badcfe, c->d = 0x10325476; }
++static void md5_update(md5_ctx *c, const uint8_t *p, size_t n) {
++    size_t have = (size_t)(c->len & 63);
++    c->len += n;
++    while (n) {
++        size_t k = 64 - have < n ? 64 - have : n;
++        memcpy(c->buf + have, p, k), have += k, p += k, n -= k;
++        if (have == 64) md5_block(c, c->buf), have = 0;
++    }
++}
++static void md5_final(md5_ctx *c, uint8_t out[16]) {
++    uint64_t bits = c->len * 8;
++    uint8_t pad = 0x80, z = 0;
++    md5_update(c, &pad, 1);
++    while ((c->len & 63) != 56) md5_update(c, &z, 1);
++    uint8_t l[8];
++    for (int i = 0; i < 8; i++) l[i] = (uint8_t)(bits >> (8 * i));
++    md5_update(c, l, 8);
++    uint32_t w[4] = { c->a, c->b, c->c, c->d };
++    for (int i = 0; i < 16; i++) out[i] = (uint8_t)(w[i / 4] >> (8 * (i % 4)));
++}
++
++/* ---- CryptoAPI: one provider handle, a few MD5 hashes ---- */
++#define CALG_MD5     0x8003u
++#define HP_HASHVAL   2u
++#define HP_HASHSIZE  4u
++#define NTE_BAD_ALGID 0x80090008u
++#define MAX_HASH 8
++static struct { int used; md5_ctx ctx; } H[MAX_HASH];
++#define HASH_BASE 0x4D440000u           /* handles: HASH_BASE + slot + 1 */
++static int slot_of(uint32_t h) { uint32_t i = h - HASH_BASE - 1; return i < MAX_HASH && H[i].used ? (int)i : -1; }
++
++static void a_CryptAcquireContextA(void) {          /* (phProv, container, provider, type, flags) */
++    if (A32(0)) *(uint32_t *)hle_ptr(A32(0)) = 0x50524F56u;
++    RET(1, 5);
++}
++static void a_CryptReleaseContext(void) { RET(1, 2); }
++static void a_CryptCreateHash(void) {               /* (hProv, Algid, hKey, flags, phHash) */
++    if (A32(1) != CALG_MD5) { hle_set_last_error(NTE_BAD_ALGID); RET(0, 5); }
++    for (int i = 0; i < MAX_HASH; i++) if (!H[i].used) {
++        H[i].used = 1, md5_init(&H[i].ctx);
++        if (A32(4)) *(uint32_t *)hle_ptr(A32(4)) = HASH_BASE + (uint32_t)i + 1;
++        RET(1, 5);
++    }
++    RET(0, 5);
++}
++static void a_CryptHashData(void) {                 /* (hHash, pbData, dwDataLen, flags) */
++    int i = slot_of(A32(0));
++    if (i < 0) RET(0, 4);
++    if (A32(2)) md5_update(&H[i].ctx, (const uint8_t *)hle_ptr(A32(1)), A32(2));
++    RET(1, 4);
++}
++static void a_CryptGetHashParam(void) {             /* (hHash, dwParam, pbData, pdwDataLen, flags) */
++    int i = slot_of(A32(0));
++    uint32_t *plen = A32(3) ? (uint32_t *)hle_ptr(A32(3)) : NULL;
++    if (i < 0 || !plen) RET(0, 5);
++    if (A32(1) == HP_HASHSIZE) {
++        if (A32(2)) *(uint32_t *)hle_ptr(A32(2)) = 16;
++        *plen = 4;
++        RET(1, 5);
++    }
++    if (A32(1) != HP_HASHVAL) RET(0, 5);
++    if (!A32(2)) { *plen = 16; RET(1, 5); }
++    if (*plen < 16) { *plen = 16; hle_set_last_error(234u /* ERROR_MORE_DATA */); RET(0, 5); }
++    md5_ctx c = H[i].ctx;                           /* the value, as often as asked */
++    md5_final(&c, (uint8_t *)hle_ptr(A32(2)));
++    *plen = 16;
++    RET(1, 5);
++}
++static void a_CryptDestroyHash(void) {
++    int i = slot_of(A32(0));
++    if (i >= 0) H[i].used = 0;
++    RET(i >= 0, 1);
++}
++
++/* GetFileAttributesExA(name, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA*): attributes, times, size. */
++static void k_GetFileAttributesExA(void) {
++    char path[1024];
++    struct stat st;
++    if (!ASTR(0) || A32(1) != 0 || !hle_host_path(ASTR(0), path, sizeof path) || stat(path, &st) != 0) {
++        hle_set_last_error(2u /* ERROR_FILE_NOT_FOUND */);
++        RET(0, 3);
++    }
++    uint8_t *d = (uint8_t *)hle_ptr(A32(2));
++    memset(d, 0, 36);
++    uint32_t attr = S_ISDIR(st.st_mode) ? 0x10u : 0x80u;   /* FILE_ATTRIBUTE_DIRECTORY / _NORMAL */
++    uint64_t ft = ((uint64_t)st.st_mtime + 11644473600ull) * 10000000ull;
++    memcpy(d, &attr, 4);
++    for (int k = 0; k < 3; k++) memcpy(d + 4 + 8 * k, &ft, 8);
++    uint32_t hi = (uint32_t)((uint64_t)st.st_size >> 32), lo = (uint32_t)st.st_size;
++    if (S_ISDIR(st.st_mode)) hi = lo = 0;
++    memcpy(d + 28, &hi, 4), memcpy(d + 32, &lo, 4);
++    RET(1, 3);
++}
++static void k_DisableThreadLibraryCalls(void) { RET(1, 1); }
++
++static const win32hle_shim upatch_shims[] = {
++    { "CryptAcquireContextA",     a_CryptAcquireContextA },
++    { "CryptReleaseContext",      a_CryptReleaseContext },
++    { "CryptCreateHash",          a_CryptCreateHash },
++    { "CryptHashData",            a_CryptHashData },
++    { "CryptGetHashParam",        a_CryptGetHashParam },
++    { "CryptDestroyHash",         a_CryptDestroyHash },
++    { "GetFileAttributesExA",     k_GetFileAttributesExA },
++    { "DisableThreadLibraryCalls", k_DisableThreadLibraryCalls },
++    { NULL, NULL },
++};
++
++/* Before win32_gaps (which would answer them with failures). */
++void upatch_register(void) { win32hle_register(upatch_shims); }
++
++/* After the saved registry is loaded: UPatch's settings, as its installer and settings program write them. Returns
++ * whether UPatch is in (EMPIRESX.UPM and upatch.ini at the install root). */
++int upatch_seed_registry(const char *root) {
++    char p[4096];
++    snprintf(p, sizeof p, "%s/EMPIRESX.UPM", root);
++    if (access(p, R_OK) != 0) return 0;
++    unsigned res = 0;
++    snprintf(p, sizeof p, "%s/upatch.ini", root);
++    FILE *f = fopen(p, "r");
++    char line[128];
++    while (f && fgets(line, sizeof line, f)) sscanf(line, "ResNum=%u", &res);
++    if (f) fclose(f);
++    /* up.dll refuses to start without screenshots/ ("Files missing or installation corrupted!"). It is empty in
++       the install, so the web page's manifest (files only) never brings it to the browser: make it here */
++    snprintf(p, sizeof p, "%s/screenshots", root);
++    mkdir(p, 0755);
++    hle_reg_set_dword(HKLM, UP_KEY, "Ver", UP_VER);
++    hle_reg_set_dword(HKLM, UP_KEY, "ResNum", res);
++    hle_reg_set_dword(HKLM, UP_KEY, "Wnd", 0);
++    hle_reg_set_dword(HKLM, UP_KEY, "LangNum", 0);
++    static const char *const off[] = { "EditorEnh", "EnableHU", "EnableHT", "ImproveRC", "DisableStartupV", "DisableTS" };
++    for (size_t i = 0; i < sizeof off / sizeof *off; i++) hle_reg_set_dword(HKLM, UP_KEY, off[i], 0);
++    /* up.dll: the running exe must be <EXE Path>\EMPIRESX.EXE, compared by length, so no trailing backslash here
++     * (the exe is C:\EMPIRESX.EXE); and its files (data2\..., gamex\...) are opened relative to the current folder. */
++    hle_reg_set_string(HKLM, ROR_KEY, "EXE Path", "C:");
++    fprintf(stderr, "[upatch] UPatch HD 1.2 R4, ResNum %u\n", res);
++    return 1;
++}
+diff --git a/tools/lift/lift_image.py b/tools/lift/lift_image.py
+index 5c01f07..eebcccd 100644
+--- a/tools/lift/lift_image.py
++++ b/tools/lift/lift_image.py
+@@ -505,16 +505,28 @@ def dispatch_table_targets(md, mem, base, code, wanted, owned=lambda a: False) -
+     return out
+ 
+ 
+-def apply_overrides(gen: Path, listing: Path) -> None:
++def apply_overrides(gen: Path, listing: Path, exe: str | None = None) -> None:
+     """Rename the lifted bodies listed in overrides.txt to sub_XXXXXXXX_lifted: the host's
+-    HLE function of the original name then takes their calls (see overrides.txt)."""
++    HLE function of the original name then takes their calls (see overrides.txt). A line with
++    sig=<hex> applies only when the exe's bytes at the VA are those (aoe1-on-browser patches/aoe1/0011:
++    the same routine sits at different addresses in the plain exe and UPatch HD's)."""
+     import re
+     if not listing.exists():
+         return
+-    vas = [int(l.split()[0], 16) for l in listing.read_text().splitlines()
+-           if l.strip() and not l.lstrip().startswith("#") and l.split()[0].startswith("0x")]
+-    for va in vas:
++    mem = base = None
++    if exe:
++        import pefile
++        pe = pefile.PE(exe, fast_load=True)
++        mem, base = pe.get_memory_mapped_image(), pe.OPTIONAL_HEADER.ImageBase
++    for l in listing.read_text().splitlines():
++        if not l.strip() or l.lstrip().startswith("#") or not l.split()[0].startswith("0x"):
++            continue
++        va = int(l.split()[0], 16)
+         name = f"sub_{va:08X}"
++        sig = next((bytes.fromhex(t[4:]) for t in l.split() if t.startswith("sig=")), None)
++        if sig is not None and mem is not None and bytes(mem[va - base:va - base + len(sig)]) != sig:
++            print(f"override {name}: not this exe's (its bytes there differ)")
++            continue
+         hit = False
+         for f in gen.glob("recomp_*.c"):
+             text = f.read_text()
+@@ -615,7 +627,7 @@ def main():
+     # lift_image leaves the header and the dispatch table to the caller (one table may span
+     # several modules); with one module we write both here, in generate.py's format.
+     out = Path(a.out)
+-    apply_overrides(out, ROOT / "tools" / "lift" / "overrides.txt")
++    apply_overrides(out, ROOT / "tools" / "lift" / "overrides.txt", a.exe)
+     with open(out / "recomp_funcs.h", "w") as f:
+         f.write("#pragma once\n#include <stdint.h>\n\n")
+         f.write("".join(f"void sub_{va:08X}(void);\n" for va in entries))
+diff --git a/tools/lift/overrides.txt b/tools/lift/overrides.txt
+index bed309d..60b45d8 100644
+--- a/tools/lift/overrides.txt
++++ b/tools/lift/overrides.txt
+@@ -3,7 +3,9 @@
+ # of the original name takes every direct call and the dispatch table entry.
+ #
+ # VA          implemented in            why
+-0x00527E2B    src/linux/aoc_inflate.c   hand-written resumable inflate whose coroutine copies
++0x00527E2B    src/linux/aoc_inflate.c   sig=558bec53515256578b752089ae88ad00 hand-written resumable inflate whose coroutine copies
+                                         the guest stack (return addresses included) out and back
+                                         in (0x606E0D/0x606E5D): not expressible as lifted C calls
+ #             (AoE1 EMPIRESX.EXE: the same code at 0x527E2B; aoe1-on-browser patches/aoe1)
++0x00525B0B    src/linux/aoc_inflate.c   sig=558bec53515256578b752089ae88ad00 the same, in UPatch HD's EMPIRESX.EXE
++#             (aoe1-on-browser patches/aoe1/0011). Each applies only where its bytes are: the host's two are weak.
+diff --git a/tools/native/native.mk b/tools/native/native.mk
+index d718ba3..a1c967d 100644
+--- a/tools/native/native.mk
++++ b/tools/native/native.mk
+@@ -31,7 +31,7 @@ $(PC)/win32hle/%.c $(PC)/win32hle/%.h $(PC)/recomp32/%.h: $(PC_STAMP) ;
+ # few symbols the lifted code expects from them come from src/linux/runtime_glue.c.
+ RT_SRC  :=
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/widescreen.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/widescreen.c \
+            src/net/dplay_net.c src/net/net_queue.c src/net/net_native.c
+ 
+ SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_ttf freetype2)
+diff --git a/tools/web/serve.py b/tools/web/serve.py
+index feea183..6d4062b 100644
+--- a/tools/web/serve.py
++++ b/tools/web/serve.py
+@@ -102,7 +102,8 @@ def manifest(install):
+     for d, _subdirs, names in os.walk(install):
+         for n in sorted(names):
+             full = os.path.join(d, n)
+-            files.append([os.path.relpath(full, install).replace(os.sep, "/"), os.path.getsize(full)])
++            st = os.stat(full)   # path, size, mtime (s): the page refreshes a cached copy older than the server's
++            files.append([os.path.relpath(full, install).replace(os.sep, "/"), st.st_size, int(st.st_mtime)])
+     return json.dumps({"files": files}).encode()
+ 
+ 
+diff --git a/tools/web/web.mk b/tools/web/web.mk
+index a6fd55e..5e081d7 100644
+--- a/tools/web/web.mk
++++ b/tools/web/web.mk
+@@ -29,7 +29,7 @@ HLE_SRC := $(addprefix $(PC)/win32hle/,$(notdir $(filter-out %_selftest.c,$(wild
+ $(PC)/win32hle/%.c: $(PC_COPY)/.patched ;
+ .SECONDARY:
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/widescreen.c src/web/web_fs.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/widescreen.c src/web/web_fs.c \
+            src/net/dplay_net.c src/net/net_queue.c src/web/net_web.c
+ 
+ PORTS   := -sUSE_SDL=2 -sUSE_SDL_TTF=2 -sUSE_FREETYPE=1 -sUSE_ZLIB=1
+diff --git a/web/page.js b/web/page.js
+index ec08362..585eb74 100644
+--- a/web/page.js
++++ b/web/page.js
+@@ -121,10 +121,11 @@ async function cachedTag(base) {
+   try { return await (await (await base.getFileHandle(TAG_FILE)).getFile()).text(); } catch { return null; }
+ }
+ 
+-async function sizeOf(base, path) {
++async function statOf(base, path) {   // { size, time } of a cached file (time: when this browser wrote it), or null
+   try {
+     const [d, name] = await dirOf(base, path, false);
+-    return (await (await d.getFileHandle(name)).getFile()).size;
++    const f = await (await d.getFileHandle(name)).getFile();
++    return { size: f.size, time: f.lastModified };
+   } catch { return null; }
+ }
+ 
+@@ -134,10 +135,13 @@ async function updateInstall() {
+   if (!tag || tag === (await cachedTag(base))) return;
+   const list = await (await fetchRetry('install/manifest.json', { cache: 'no-store' })).json();
+   const stale = [];
+-  for (const [p, n] of list.files) {
++  // Missing, or (the game's own writes aside) resized or changed on the server since this browser cached it: the
++  // manifest's third column is the server file's mtime in seconds (patches/aoe1/0011: UPatch HD replaces AI scripts
++  // and scenarios with files of the same size).
++  for (const [p, n, t] of list.files) {
+     if (skip(p)) continue;
+-    const have = await sizeOf(base, p);
+-    if (have === null || (have !== n && !USER_DATA.test(p))) stale.push([p, n]);
++    const have = await statOf(base, p);
++    if (have === null || (!USER_DATA.test(p) && (have.size !== n || (t && t * 1000 > have.time)))) stale.push([p, n]);
+   }
+   if (stale.length) {
+     const total = stale.reduce((t, [, n]) => t + n, 0);
+@@ -172,14 +176,21 @@ async function exeProblem(file) {
+       .map((b) => b.toString(16).padStart(2, '0')).join('');
+     if (got === want.sha256) return null;
+   }
+-  return `Your EMPIRESX.EXE (${file.size} bytes) is not the one this build runs: it needs The Rise of Rome as the ` +
+-         `Gold Edition disc installs it (${want.size} bytes, SHA-256 ${want.sha256.slice(0, 12)}…).`;
++  return `Your ${file.name || 'EMPIRESX.EXE'} (${file.size} bytes) is not the one this build runs: it needs ` +
++         `${want.size} bytes, SHA-256 ${want.sha256.slice(0, 12)}… (The Rise of Rome as the Gold Edition disc installs ` +
++         `it, or with UPatch HD as the server's setup made it).`;
+ }
+ 
+-async function copiedExe() {   // Rise of Rome's EMPIRESX.EXE, at the install's root (aoe1-on-browser patches/aoe1)
+-  for await (const [n, f] of (await root()).entries())
+-    if (f.kind === 'file' && n.toLowerCase() === 'empiresx.exe') return f.getFile();
+-  return null;
++// The image this build runs, at the install's root (aoe1-on-browser patches/aoe1): Rise of Rome's EMPIRESX.EXE, or with
++// UPatch HD in, EMPIRESX.UPM (UPatch's EMPIRESX.EXE with its up.dll inside; patches/aoe1/0011).
++async function copiedExe() {
++  let exe = null;
++  for await (const [n, f] of (await root()).entries()) {
++    if (f.kind !== 'file') continue;
++    if (n.toLowerCase() === 'empiresx.upm') return f.getFile();
++    if (n.toLowerCase() === 'empiresx.exe') exe = f;
++  }
++  return exe ? exe.getFile() : null;
+ }
+ 
+ async function checkStorage(needed) {

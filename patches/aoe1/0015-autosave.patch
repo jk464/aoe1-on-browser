@@ -1,0 +1,243 @@
+aoe1: the game saves itself every few minutes of play (aoe1-on-browser, 2026-12-15).
+Every AOE1_AUTOSAVE minutes (the page's ?autosave=, default 5, 0 = off) a single-player game is written as
+savegame\Autosave <date> <time>.gmx, an ordinary saved game; the newest three stay. From the host's poll hook, which
+runs between two frames, through the world's own save method (src/linux/autosave.c has the how). UPatch HD's exe only.
+
+diff --git a/src/linux/autosave.c b/src/linux/autosave.c
+new file mode 100644
+index 0000000..ebd1ddd
+--- /dev/null
++++ b/src/linux/autosave.c
+@@ -0,0 +1,148 @@
++/*
++ * autosave.c: the game saves itself while you play (aoe1-on-browser patches/aoe1/0015). The game has no such feature.
++ *
++ * Every AOE1_AUTOSAVE minutes of play (the page's ?autosave=; default 5, 0 = off) a single-player game is written to
++ * savegame/ as "Autosave <date> <time>.gmx", an ordinary saved game: Load Saved Game lists it. The newest KEEP
++ * stay; only files with exactly such a name are ever removed, and only after a new one was written whole, so a crash
++ * in the middle of a save costs that one and not the ones before.
++ *
++ * How: the host's poll hook runs in the game's PeekMessage/GetMessage, which the game calls in one place each, its
++ * main loop (0x417B25, 0x417B6D): between two frames, never inside an update of the world. There it calls what
++ * the game's own save (0x501250, the Save Game screen's) calls to write the file, the world's method at vtable + 0xD8
++ * (0x51E0C0: opens savegame\<name>, writes, closes; 1 = written), without the rest of that function: it would close
++ * the player's dialogs, unpause, and make the autosave's name the game's own.
++ *
++ * Only play counts: the game screen is in front and the world's clock moves (not paused, not in a menu). Not in
++ * multiplayer: a game is restored there from every player's file of the same name, and these would differ.
++ *
++ * The addresses are UPatch HD's EMPIRESX.EXE's (all of its builds). With another exe it stays off (known_exe).
++ */
++#include <dirent.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "win32hle.h"
++
++#define GAME_PTR     0x00580E38u      /* the game object */
++#define GAME_MODE    0x1B0u           /* 4: a game is being played */
++#define GAME_WORLD   0x3F4u
++#define GAME_SINGLE  0x97Du           /* byte, what 0x41B750 returns: 1 in single player */
++#define WORLD_TIME   0x4u             /* ms of game time */
++#define WORLD_SAVE   0xD8u            /* vtable: bool __thiscall save(const char *name) */
++#define SAVE_FN      0x0051E0C0u
++#define PANEL_NOW    (0x005830E8u + 0xCu)   /* the panel system's current panel (0x451AB0) */
++#define PANEL_NAME   0x1Cu
++#define COMPRESS     0x00558094u      /* 1: saved games are deflated; the game's own save sets it too */
++
++#define KEEP 3
++#define NAME_LEN 31                   /* "Autosave 2026-12-15 14h32m.gmx" + NUL: no dot but the last, the game cuts there */
++
++static void (*g_prev_poll)(void);
++static char g_dir[4096];
++static uint32_t g_every;              /* ms of play between two saves */
++static uint32_t g_played, g_last_tick, g_world, g_world_time;
++static int g_known = -1;
++
++static int known_exe(void) {
++    static const uint8_t code[] = { 0x81,0xEC,0x2C,0x01,0x00,0x00, 0x8B,0x84,0x24,0x30,0x01,0x00,0x00, 0xC7,0x05,0x04,0xF8,0x55,0x00 };
++    for (size_t i = 0; i < sizeof code; i++) if (MEM8(SAVE_FN + i) != code[i]) return 0;
++    return 1;
++}
++
++static int is_autosave(const char *n) {
++    static const char form[] = "Autosave 0000-00-00 00h00m.gmx";
++    if (strlen(n) != sizeof form - 1) return 0;
++    for (size_t i = 0; form[i]; i++)
++        if (form[i] == '0' ? (n[i] < '0' || n[i] > '9') : n[i] != form[i]) return 0;
++    return 1;
++}
++
++/* All but the newest KEEP go: the names sort by time */
++static void prune(void) {
++    for (int guard = 0; guard < 64; guard++) {
++        DIR *d = opendir(g_dir);
++        if (!d) return;
++        char oldest[NAME_LEN] = "";
++        int n = 0;
++        for (struct dirent *e; (e = readdir(d));) {
++            if (!is_autosave(e->d_name)) continue;
++            n++;
++            if (!*oldest || strcmp(e->d_name, oldest) < 0) memcpy(oldest, e->d_name, NAME_LEN);
++        }
++        closedir(d);
++        if (n <= KEEP) return;
++        char p[sizeof g_dir + NAME_LEN + 1];
++        snprintf(p, sizeof p, "%s/%s", g_dir, oldest);
++        if (unlink(p) != 0) return;
++        hle_path_changed();
++    }
++}
++
++static void save(uint32_t world) {
++    char name[64], p[sizeof g_dir + 66];
++    time_t t = time(NULL);
++    strftime(name, sizeof name, "Autosave %Y-%m-%d %Hh%Mm.gmx", localtime(&t));
++    uint32_t t0 = hle_ticks_ms(), ecx0 = g_ecx, esp0 = g_esp;
++    g_esp -= 64;                                     /* the name, on the guest's stack below what is in use */
++    uint32_t arg = g_esp;
++    memcpy((void *)ADDR(arg), name, sizeof name);
++    MEM32(COMPRESS) = 1;
++    g_ecx = world;
++    int ok = hle_call_guest(SAVE_FN, 1, &arg) & 0xFF;
++    g_ecx = ecx0, g_esp = esp0;
++    hle_path_changed();
++    struct stat st;
++    snprintf(p, sizeof p, "%s/%s", g_dir, name);
++    if (ok && stat(p, &st) == 0 && st.st_size > 0) {
++        fprintf(stderr, "[autosave] %s: %ld KB in %u ms\n", name, (long)(st.st_size / 1024), hle_ticks_ms() - t0);
++        prune();
++    } else {
++        fprintf(stderr, "[autosave] %s could not be written\n", name);
++    }
++}
++
++static void look(void) {
++    uint32_t now = hle_ticks_ms(), dt = now - g_last_tick;
++    if (dt < 200) return;
++    g_last_tick = now;
++    uint32_t game = MEM32(GAME_PTR);
++    if (!game) return;
++    uint32_t world = MEM32(game + GAME_WORLD), panel = MEM32(PANEL_NOW);
++    if (!world || !panel || MEM32(game + GAME_MODE) != 4 || MEM8(game + GAME_SINGLE) != 1) return;
++    uint32_t pname = MEM32(panel + PANEL_NAME);
++    if (!pname || strcmp((const char *)ADDR(pname), "Game Screen")) return;
++    if (g_known < 0 && !(g_known = known_exe()))
++        fprintf(stderr, "[autosave] off: not the EMPIRESX.EXE it was made for (UPatch HD's)\n");
++    if (!g_known || MEM32(MEM32(world) + WORLD_SAVE) != SAVE_FN) return;
++    uint32_t time = MEM32(world + WORLD_TIME);
++    if (world != g_world || time < g_world_time) g_played = 0;         /* another game: started or loaded */
++    else if (time != g_world_time) g_played += dt < 1000 ? dt : 1000;  /* a hidden tab's long gaps are not play */
++    g_world = world, g_world_time = time;
++    if (g_played < g_every) return;
++    g_played = 0;
++    save(world);
++    g_last_tick = hle_ticks_ms();
++}
++
++static void poll_hook(void) {
++    if (g_prev_poll) g_prev_poll();
++    look();
++}
++
++void autosave_install(const char *root) {
++    const char *v = getenv("AOE1_AUTOSAVE");
++    double min = v && *v ? atof(v) : 5;
++    if (!(min > 0)) { fprintf(stderr, "[autosave] off\n"); return; }
++    if (min > 600) min = 600;
++    g_every = (uint32_t)(min * 60000);
++    snprintf(g_dir, sizeof g_dir, "%s/savegame", root);
++    mkdir(g_dir, 0755);
++    g_prev_poll = hle_screen_poll_hook;
++    hle_screen_poll_hook = poll_hook;
++    fprintf(stderr, "[autosave] every %g minutes of play\n", min);
++}
+diff --git a/src/linux/main.c b/src/linux/main.c
+index 93c4c57..96e5951 100644
+--- a/src/linux/main.c
++++ b/src/linux/main.c
+@@ -33,6 +33,7 @@ void dplay_net_install(void);      /* src/net/dplay_net.c: multiplayer over the
+ void ddraw_debug_register(void);   /* ddraw_debug.c: AOE2_TRACE_BLT / AOE2_DUMP_SURFACES */
+ void upatch_register(void);        /* upatch.c: UPatch HD's up.dll (aoe1-on-browser patches/aoe1/0011) */
+ int  upatch_seed_registry(const char *root, char *image, size_t n);
++void autosave_install(const char *root);   /* autosave.c: a save every few minutes (patches/aoe1/0015) */
+ void widescreen_init(void);        /* widescreen.c: AOE2_RESOLUTION=WxH custom mode */
+ int  widescreen_base_width(void);
+ 
+@@ -142,6 +143,7 @@ int main(int argc, char **argv) {
+         fprintf(stderr, "[aoe2] no window; continuing headless\n");
+     edit_overlay_install();         /* EDIT controls over the picture (chains screen.c's hook) */
+     dplay_net_install();            /* DirectPlay's messages, taken at each pump (chains the poll hook) */
++    autosave_install(root);         /* last but the mouse: chains the poll hook too */
+ #ifdef __EMSCRIPTEN__
+     web_input_install();            /* Pointer Lock relative mouse bridge on the game thread */
+ #endif
+diff --git a/tools/native/native.mk b/tools/native/native.mk
+index a1c967d..81ef1aa 100644
+--- a/tools/native/native.mk
++++ b/tools/native/native.mk
+@@ -31,7 +31,7 @@ $(PC)/win32hle/%.c $(PC)/win32hle/%.h $(PC)/recomp32/%.h: $(PC_STAMP) ;
+ # few symbols the lifted code expects from them come from src/linux/runtime_glue.c.
+ RT_SRC  :=
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/widescreen.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/widescreen.c \
+            src/net/dplay_net.c src/net/net_queue.c src/net/net_native.c
+ 
+ SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_ttf freetype2)
+diff --git a/tools/web/web.mk b/tools/web/web.mk
+index 5e081d7..761e033 100644
+--- a/tools/web/web.mk
++++ b/tools/web/web.mk
+@@ -29,7 +29,7 @@ HLE_SRC := $(addprefix $(PC)/win32hle/,$(notdir $(filter-out %_selftest.c,$(wild
+ $(PC)/win32hle/%.c: $(PC_COPY)/.patched ;
+ .SECONDARY:
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/widescreen.c src/web/web_fs.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/widescreen.c src/web/web_fs.c \
+            src/net/dplay_net.c src/net/net_queue.c src/web/net_web.c
+ 
+ PORTS   := -sUSE_SDL=2 -sUSE_SDL_TTF=2 -sUSE_FREETYPE=1 -sUSE_ZLIB=1
+diff --git a/web/index.html b/web/index.html
+index 2857127..1688740 100644
+--- a/web/index.html
++++ b/web/index.html
+@@ -881,6 +881,7 @@
+       <dt>Enter</dt><dd>In-game multiplayer chat</dd>
+     </dl>
+     <p style="margin:14px 0 0;font-size:12px;color:var(--dim)">All standard Age of Empires hotkeys and control groups (Ctrl+1–9) work in-game. Drag &amp; drop saves, replays, or scenarios onto the lobby panel to import them.</p>
++    <p style="margin:8px 0 0;font-size:12px;color:var(--dim)">Single-player games save themselves every 5 minutes of play: the newest three are in Saved Game as “Autosave …”. Put ?autosave=10 in the address for every 10 minutes, ?autosave=0 for none.</p>
+     <button id="help-close" class="primary" style="margin-top:14px;width:100%">Close</button>
+   </div>
+ </div>
+diff --git a/web/page.js b/web/page.js
+index 572d90b..f75c2da 100644
+--- a/web/page.js
++++ b/web/page.js
+@@ -197,7 +197,12 @@ async function copiedExe() {
+ // install has each of its sizes in upatch/<WxH>/, and the game runs the one AOE1_RES names (src/linux/upatch.c).
+ // Without ?res= the server's default (setup's AOE1_RES). Returns [res or '', problem or null].
+ const RES_PARAM = (new URLSearchParams(location.search).get('res') || '').trim().toLowerCase();
+-const RES_KEEP = (sep) => (RES_PARAM ? `${sep}res=${encodeURIComponent(RES_PARAM)}` : '');   // across reloads
++// Minutes of play between the game's autosaves (?autosave=10; 0 = off; src/linux/autosave.c, aoe1-on-browser patches/aoe1/0015)
++const AUTOSAVE_PARAM = (/^\d+(\.\d+)?$/.exec((new URLSearchParams(location.search).get('autosave') || '').trim()) || [''])[0];
++const RES_KEEP = (sep) => {   // both, across reloads
++  const q = [RES_PARAM && `res=${encodeURIComponent(RES_PARAM)}`, AUTOSAVE_PARAM && `autosave=${AUTOSAVE_PARAM}`].filter(Boolean);
++  return q.length ? sep + q.join('&') : '';
++};
+ async function resProblem() {
+   if (!RES_PARAM) return null;
+   const sizes = [];
+@@ -1954,6 +1959,7 @@ async function play(launch) {
+       m.ENV.AOE2_ACCEPT_EULA = '1';
+       m.ENV.AOE2_RESOLUTION = launchedRes;
+       if (RES_PARAM) m.ENV.AOE1_RES = RES_PARAM;   // UPatch HD's build (resProblem)
++      if (AUTOSAVE_PARAM) m.ENV.AOE1_AUTOSAVE = AUTOSAVE_PARAM;
+       if (debugTrace) m.ENV.AOE2_TRACE_VIDEO = '1', m.ENV.AOE2_TRACE_DPLAY = '1', m.ENV.AOE2_TRACE_CDAUDIO = '1', m.ENV.HLE_FILETRACE = '1';
+       if (launch && launch.lobby) {
+         m.ENV.AOE2_ARGS = 'LOBBY';

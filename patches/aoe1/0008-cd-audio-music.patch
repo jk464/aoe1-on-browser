@@ -1,0 +1,363 @@
+aoe1: the music. Age of Empires plays it from its CD's Red Book audio tracks through MCI's CD-audio device (the
+original Age of Empires disc's tracks 2-14; the Gold Edition disc has none). src/linux/cdaudio.c answers the
+mciSendCommandA calls the game makes (open by type id, TMSF, number of tracks, play from/to with MM_MCINOTIFY to its
+window, pause, stop, close) by playing <root>/cdaudio/trackNN.mpg, ripped at install from the owner's bin/cue
+(aoe1-on-browser docker/aoe1-cdaudio.py), with pl_mpeg into a win32hle audio stream, fed from the window's pump.
+No cdaudio/ folder: the open fails as before. The page's ?debug turns on its trace (AOE2_TRACE_CDAUDIO).
+
+diff --git a/src/linux/cdaudio.c b/src/linux/cdaudio.c
+new file mode 100644
+index 0000000..504da30
+--- /dev/null
++++ b/src/linux/cdaudio.c
+@@ -0,0 +1,291 @@
++/*
++ * cdaudio.c - the disc's music: MCI's CD-audio device, playing ripped tracks.
++ *
++ * Age of Empires plays its music as Red Book tracks on its CD (2 to 14 on the
++ * original Age of Empires disc). The Rise of Rome looks for them on the CD
++ * drive and, without them, plays nothing. What the game uses (0x450BE6-0x451D36,
++ * handler 0x451AA4):
++ *
++ *   MCI_OPEN    by type id MCI_DEVTYPE_CD_AUDIO (0x204), shareable;
++ *   MCI_SET     time format TMSF;
++ *   MCI_STATUS  number of tracks (it plays 2..n), and what else it asks is answered;
++ *   MCI_SEEK    to a track; MCI_PLAY from track t (to t+1), with MCI_NOTIFY to its
++ *               window, and without flags to resume; MCI_PAUSE, MCI_STOP, MCI_CLOSE.
++ *   MM_MCINOTIFY  posted to that window when a play ends (successful), is replaced by
++ *               another play with MCI_NOTIFY (superseded) or stopped (aborted). The
++ *               game counts its plays and notifications and starts the next track
++ *               when they balance.
++ *
++ * The tracks are ripped at install time (setup.sh prep_aoe1, from the owner's
++ * bin/cue of the disc) to <root>/cdaudio/trackNN.mpg, MPEG-1 Layer II audio in a
++ * program stream, decoded by pl_mpeg (as the cinematics are) and pushed into a
++ * win32hle audio stream, mixed with the game's DirectSound. The decoder is fed from
++ * the window's pump (hle_screen_poll_hook), keeping about half a second queued.
++ *
++ * No cdaudio/ folder: MCI_OPEN fails as it did before (no CD-audio device). Other
++ * device types (the MIDI sequencer, MIDIMUSIC) still fail.
++ */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++#include <unistd.h>
++
++#include "pl_mpeg.h"            /* the implementation is in mciwnd.c */
++#include "win32hle.h"
++
++#define MCI_OPEN    0x0803u
++#define MCI_CLOSE   0x0804u
++#define MCI_PLAY    0x0806u
++#define MCI_SEEK    0x0807u
++#define MCI_STOP    0x0808u
++#define MCI_PAUSE   0x0809u
++#define MCI_SET     0x080Du
++#define MCI_STATUS  0x0814u
++#define MCI_RESUME  0x0855u
++
++#define MCI_NOTIFY  0x01u
++#define MCI_FROM    0x04u
++#define MCI_TO      0x08u
++#define MCI_OPEN_TYPE    0x2000u
++#define MCI_OPEN_TYPE_ID 0x1000u
++#define MCI_SEEK_TO_START 0x100u
++#define MCI_SEEK_TO_END   0x200u
++#define MCI_STATUS_ITEM   0x100u
++#define MCI_TRACK         0x10u
++
++#define MCI_STATUS_LENGTH           1u
++#define MCI_STATUS_POSITION         2u
++#define MCI_STATUS_NUMBER_OF_TRACKS 3u
++#define MCI_STATUS_MODE             4u
++#define MCI_STATUS_MEDIA_PRESENT    5u
++#define MCI_STATUS_TIME_FORMAT      6u
++#define MCI_STATUS_READY            7u
++#define MCI_STATUS_CURRENT_TRACK    8u
++#define MCI_CDA_STATUS_TYPE_TRACK   0x4001u
++#define MCI_CDA_TRACK_AUDIO         1088u
++#define MCI_CDA_TRACK_OTHER         1089u
++#define MCI_MODE_STOP  525u
++#define MCI_MODE_PLAY  526u
++#define MCI_MODE_PAUSE 529u
++#define MCI_FORMAT_TMSF 10u
++
++#define MCI_DEVTYPE_CD_AUDIO 0x204u
++#define MCIERR_DEVICE_NOT_INSTALLED (256u + 50u)
++#define MCIERR_INVALID_DEVICE_ID    (256u + 1u)
++#define MCIERR_OUTOFRANGE           (256u + 26u)
++
++#define MM_MCINOTIFY 0x03B9u
++#define MCI_NOTIFY_SUCCESSFUL 1u
++#define MCI_NOTIFY_SUPERSEDED 2u
++#define MCI_NOTIFY_ABORTED    4u
++
++#define DEV_ID 0x0CDu           /* the device id handed out (one CD drive) */
++#define MAX_TRACK 99
++
++static struct {
++    char dir[4096];             /* <root>/cdaudio */
++    int ntracks;                /* the highest trackNN.mpg; track 1 is the data track */
++    int open;
++    enum { STOPPED, PLAYING, PAUSED } mode;
++    int track, to;              /* playing track; stop before `to` (0: to the end) */
++    plm_t *plm;
++    int stream;                 /* hle_audio_stream id, -1 none */
++    uint32_t notify_hwnd;       /* a play's MCI_NOTIFY outstanding to this window */
++    uint32_t last_hwnd;         /* the window of the last MCI_NOTIFY (a resume reports there) */
++} C = { .stream = -1 };
++
++static uint32_t *U32(uint32_t va) { return (uint32_t *)hle_ptr(va); }   /* a guest dword */
++
++static int g_trace = -1;
++#define TRACE(...) do { if (g_trace < 0) g_trace = getenv("AOE2_TRACE_CDAUDIO") != NULL; \
++                        if (g_trace) fprintf(stderr, "[cdaudio] " __VA_ARGS__); } while (0)
++
++static void track_path(int t, char *out, size_t n) { snprintf(out, n, "%s/track%02d.mpg", C.dir, t); }
++static int track_exists(int t) { char p[4200]; track_path(t, p, sizeof p); return access(p, R_OK) == 0; }
++
++static void notify(uint32_t how) {
++    if (!C.notify_hwnd) return;
++    TRACE("notify 0x%X: %u\n", C.notify_hwnd, how);
++    hle_post_message(C.notify_hwnd, MM_MCINOTIFY, how, DEV_ID);
++    C.notify_hwnd = 0;
++}
++
++static void unload(void) {
++    if (C.stream >= 0) hle_audio_stream_close(C.stream);
++    if (C.plm) plm_destroy(C.plm);
++    C.stream = -1, C.plm = NULL;
++}
++
++/* Open track t at its start; 0 when it is not there (the data track, a gap). */
++static int load(int t) {
++    unload();
++    char p[4200];
++    track_path(t, p, sizeof p);
++    if (!(C.plm = plm_create_with_filename(p))) { TRACE("no %s\n", p); return 0; }
++    plm_set_video_enabled(C.plm, 0);
++    plm_set_audio_enabled(C.plm, 1);
++    plm_set_loop(C.plm, 0);
++    C.stream = hle_audio_stream_open(plm_get_samplerate(C.plm), 2);
++    C.track = t;
++    TRACE("track %d: %s, %.1f s\n", t, p, plm_get_duration(C.plm));
++    return 1;
++}
++
++static void stop(int how_notify) {
++    unload();
++    C.mode = STOPPED;
++    if (how_notify) notify(how_notify);
++}
++
++/* The pump: keep about half a second queued; at a track's end go on, or stop and tell. */
++static void poll(void) {
++    if (C.mode != PLAYING || !C.plm) return;
++    int rate = plm_get_samplerate(C.plm);
++    while (C.stream >= 0 && hle_audio_stream_queued(C.stream) < rate / 2) {
++        plm_samples_t *s = plm_decode_audio(C.plm);
++        if (!s) break;
++        int16_t pcm[PLM_AUDIO_SAMPLES_PER_FRAME * 2];
++        for (unsigned i = 0; i < s->count * 2; i++) {
++            float v = s->interleaved[i] * 32767.0f;
++            pcm[i] = (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);
++        }
++        hle_audio_stream_push(C.stream, pcm, (int)s->count);
++    }
++    if (!plm_has_ended(C.plm) || (C.stream >= 0 && hle_audio_stream_queued(C.stream) > 0)) return;
++    int next = C.track + 1;
++    if ((C.to == 0 || next < C.to) && next <= C.ntracks && load(next)) return;   /* played through */
++    TRACE("end of track %d\n", C.track);
++    if (!C.notify_hwnd) C.notify_hwnd = C.last_hwnd;   /* a resumed play still ends in a notification */
++    stop(MCI_NOTIFY_SUCCESSFUL);
++}
++
++static void (*g_prev_poll)(void);
++static void poll_hook(void) {
++    if (g_prev_poll) g_prev_poll();
++    poll();
++}
++
++/* TMSF: track in the low byte (minutes, seconds, frames above it: only a track's start is used). */
++static int tmsf_track(uint32_t v) { return (int)(v & 0xFF); }
++
++static uint32_t status(uint32_t flags, uint32_t item, uint32_t track, uint32_t *ret) {
++    switch (item) {
++    case MCI_STATUS_NUMBER_OF_TRACKS: *ret = (uint32_t)C.ntracks; break;
++    case MCI_STATUS_MODE: *ret = C.mode == PLAYING ? MCI_MODE_PLAY : C.mode == PAUSED ? MCI_MODE_PAUSE : MCI_MODE_STOP; break;
++    case MCI_STATUS_MEDIA_PRESENT: case MCI_STATUS_READY: *ret = 1; break;
++    case MCI_STATUS_TIME_FORMAT: *ret = MCI_FORMAT_TMSF; break;
++    case MCI_STATUS_CURRENT_TRACK: *ret = (uint32_t)(C.track ? C.track : 1); break;
++    case MCI_STATUS_POSITION:
++        *ret = (uint32_t)(C.track ? C.track : 1);
++        if (C.plm && !(flags & MCI_TRACK)) {
++            int s = (int)plm_get_time(C.plm);
++            *ret |= (uint32_t)(s / 60) << 8 | (uint32_t)(s % 60) << 16;
++        }
++        break;
++    case MCI_STATUS_LENGTH: {                       /* in MSF: minutes low byte, seconds above */
++        int t = (flags & MCI_TRACK) ? (int)track : 0, s = 0;
++        if (t) {
++            char p[4200]; track_path(t, p, sizeof p);
++            plm_t *m = plm_create_with_filename(p);
++            if (m) s = (int)plm_get_duration(m), plm_destroy(m);
++        }
++        *ret = (uint32_t)(s / 60) | (uint32_t)(s % 60) << 8;
++        break;
++    }
++    case MCI_CDA_STATUS_TYPE_TRACK: *ret = track_exists((int)track) ? MCI_CDA_TRACK_AUDIO : MCI_CDA_TRACK_OTHER; break;
++    default: *ret = 0; break;
++    }
++    return 0;
++}
++
++/* mciSendCommandA(device, message, flags, params), stdcall. */
++static void m_mciSendCommandA(void) {
++    uint32_t dev = A32(0), msg = A32(1), flags = A32(2), pp = A32(3);
++    uint32_t r = 0;
++    TRACE("dev 0x%X msg 0x%X flags 0x%X\n", dev, msg, flags);
++    if (msg == MCI_OPEN) {
++        /* MCI_OPEN_PARMS: dwCallback, wDeviceID, lpstrDeviceType, lpstrElementName, lpstrAlias */
++        int cd = 0;
++        if ((flags & MCI_OPEN_TYPE_ID) && pp) cd = ((*U32(pp + 8)) & 0xFFFF) == MCI_DEVTYPE_CD_AUDIO;
++        else if ((flags & MCI_OPEN_TYPE) && pp && (*U32(pp + 8)))
++            cd = strcasecmp((const char *)hle_ptr((*U32(pp + 8))), "cdaudio") == 0;
++        if (!cd || C.ntracks < 2) { RET(MCIERR_DEVICE_NOT_INSTALLED, 4); return; }
++        (*U32(pp + 4)) = DEV_ID;
++        C.open++;
++        RET(0, 4);
++        return;
++    }
++    if (dev != DEV_ID) { RET(MCIERR_INVALID_DEVICE_ID, 4); return; }
++    if ((flags & MCI_NOTIFY) && pp) C.last_hwnd = (*U32(pp));
++    switch (msg) {
++    case MCI_CLOSE:
++        if (C.open > 0 && --C.open == 0) stop(MCI_NOTIFY_ABORTED);
++        break;
++    case MCI_SET: break;                            /* the time format: TMSF is all there is */
++    case MCI_STATUS:                                /* dwCallback, dwReturn, dwItem, dwTrack */
++        if (pp) r = status(flags, (*U32(pp + 8)), (*U32(pp + 12)), U32(pp + 4));
++        break;
++    case MCI_SEEK: {                                /* dwCallback, dwTo */
++        int t = (flags & MCI_SEEK_TO_END) ? C.ntracks : (flags & MCI_TO) && pp ? tmsf_track((*U32(pp + 4))) : 1;
++        stop(MCI_NOTIFY_ABORTED);
++        C.track = t;
++        break;
++    }
++    case MCI_PLAY: {                                /* dwCallback, dwFrom, dwTo */
++        int from = (flags & MCI_FROM) && pp ? tmsf_track((*U32(pp + 4))) : 0;
++        int to = (flags & MCI_TO) && pp ? tmsf_track((*U32(pp + 8))) : 0;
++        if (from && (from < 1 || from > C.ntracks)) { r = MCIERR_OUTOFRANGE; break; }
++        notify((flags & MCI_NOTIFY) ? MCI_NOTIFY_SUPERSEDED : MCI_NOTIFY_ABORTED);
++        if (flags & MCI_NOTIFY) C.notify_hwnd = C.last_hwnd;
++        C.to = to;
++        if (!from && C.mode == PAUSED && C.plm) {   /* resume where it paused */
++            C.stream = C.stream >= 0 ? C.stream : hle_audio_stream_open(plm_get_samplerate(C.plm), 2);
++            C.mode = PLAYING;
++            break;
++        }
++        int t = from ? from : C.track ? C.track : 2;
++        while (t <= C.ntracks && !load(t)) t++;     /* the data track and gaps are silent: on to the next */
++        if (t > C.ntracks) { stop(0); C.notify_hwnd = 0; r = MCIERR_OUTOFRANGE; break; }
++        C.mode = PLAYING;
++        TRACE("play %d (to %d)\n", t, to);
++        break;
++    }
++    case MCI_PAUSE:
++        if (C.mode == PLAYING) {
++            if (C.stream >= 0) hle_audio_stream_close(C.stream), C.stream = -1;   /* silent now */
++            C.mode = PAUSED;
++            notify(MCI_NOTIFY_ABORTED);
++        }
++        break;
++    case MCI_RESUME:
++        if (C.mode == PAUSED && C.plm) {
++            C.stream = hle_audio_stream_open(plm_get_samplerate(C.plm), 2);
++            C.mode = PLAYING;
++        }
++        break;
++    case MCI_STOP:
++        stop(MCI_NOTIFY_ABORTED);
++        break;
++    default: break;
++    }
++    if (!r && (flags & MCI_NOTIFY) && msg != MCI_PLAY && C.last_hwnd)   /* a command that is done at once */
++        hle_post_message(C.last_hwnd, MM_MCINOTIFY, MCI_NOTIFY_SUCCESSFUL, DEV_ID);
++    RET(r, 4);
++}
++
++static const win32hle_shim cdaudio_shims[] = {
++    { "mciSendCommandA", m_mciSendCommandA },
++    { NULL, NULL },
++};
++
++/* Before win32_gaps (whose mciSendCommandA fails every open): the tracks in <root>/cdaudio. */
++void cdaudio_register(const char *root) {
++    snprintf(C.dir, sizeof C.dir, "%s/cdaudio", root);
++    for (int t = MAX_TRACK; t >= 2; t--) if (track_exists(t)) { C.ntracks = t; break; }
++    win32hle_register(cdaudio_shims);
++    g_prev_poll = hle_screen_poll_hook;
++    hle_screen_poll_hook = poll_hook;
++    if (C.ntracks) fprintf(stderr, "[cdaudio] CD audio: tracks 2-%d from %s\n", C.ntracks, C.dir);
++    else fprintf(stderr, "[cdaudio] no CD audio tracks in %s: no music\n", C.dir);
++}
+diff --git a/src/linux/main.c b/src/linux/main.c
+index f581090..089d973 100644
+--- a/src/linux/main.c
++++ b/src/linux/main.c
+@@ -28,6 +28,7 @@ void dplay_stub_register_com(void);
+ void cdrom_mount(char letter, const char *dir, const char *label);   /* cdrom.c */
+ void edit_overlay_install(void);   /* edit_overlay.c */
+ void mciwnd_register(void);        /* mciwnd.c: the AVI cinematics */
++void cdaudio_register(const char *root);   /* cdaudio.c: the disc's music tracks */
+ void dplay_net_install(void);      /* src/net/dplay_net.c: multiplayer over the relay */
+ void ddraw_debug_register(void);   /* ddraw_debug.c: AOE2_TRACE_BLT / AOE2_DUMP_SURFACES */
+ void widescreen_init(void);        /* widescreen.c: AOE2_RESOLUTION=WxH custom mode */
+@@ -104,6 +105,7 @@ int main(int argc, char **argv) {
+     mkdir("windows", 0755), mkdir("windows/temp", 0755);
+     aoc_shims_register();           /* first: same-named shims registered earlier win */
+     mciwnd_register();              /* before win32_gaps' MCIWndCreateA */
++    cdaudio_register(root);         /* before win32_gaps' mciSendCommandA */
+     dplay_stub_register();
+     ddraw_debug_register();
+     /* The Gold Edition disc image's contents, mounted as D: (cdrom.c) */
+diff --git a/tools/native/native.mk b/tools/native/native.mk
+index d1f98c6..d718ba3 100644
+--- a/tools/native/native.mk
++++ b/tools/native/native.mk
+@@ -31,7 +31,7 @@ $(PC)/win32hle/%.c $(PC)/win32hle/%.h $(PC)/recomp32/%.h: $(PC_STAMP) ;
+ # few symbols the lifted code expects from them come from src/linux/runtime_glue.c.
+ RT_SRC  :=
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/widescreen.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/widescreen.c \
+            src/net/dplay_net.c src/net/net_queue.c src/net/net_native.c
+ 
+ SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_ttf freetype2)
+diff --git a/tools/web/web.mk b/tools/web/web.mk
+index 3f6138e..a6fd55e 100644
+--- a/tools/web/web.mk
++++ b/tools/web/web.mk
+@@ -29,7 +29,7 @@ HLE_SRC := $(addprefix $(PC)/win32hle/,$(notdir $(filter-out %_selftest.c,$(wild
+ $(PC)/win32hle/%.c: $(PC_COPY)/.patched ;
+ .SECONDARY:
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/widescreen.c src/web/web_fs.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/widescreen.c src/web/web_fs.c \
+            src/net/dplay_net.c src/net/net_queue.c src/web/net_web.c
+ 
+ PORTS   := -sUSE_SDL=2 -sUSE_SDL_TTF=2 -sUSE_FREETYPE=1 -sUSE_ZLIB=1
+diff --git a/web/page.js b/web/page.js
+index c995718..509a625 100644
+--- a/web/page.js
++++ b/web/page.js
+@@ -1854,7 +1854,7 @@ async function play(launch) {
+       activeModule = m;
+       m.ENV.AOE2_ACCEPT_EULA = '1';
+       m.ENV.AOE2_RESOLUTION = launchedRes;
+-      if (debugTrace) m.ENV.AOE2_TRACE_VIDEO = '1', m.ENV.AOE2_TRACE_DPLAY = '1', m.ENV.HLE_FILETRACE = '1';
++      if (debugTrace) m.ENV.AOE2_TRACE_VIDEO = '1', m.ENV.AOE2_TRACE_DPLAY = '1', m.ENV.AOE2_TRACE_CDAUDIO = '1', m.ENV.HLE_FILETRACE = '1';
+       if (launch && launch.lobby) {
+         m.ENV.AOE2_ARGS = 'LOBBY';
+         m.ENV.AOE2_LOBBY = launch.lobby;

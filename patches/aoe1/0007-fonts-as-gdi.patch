@@ -1,0 +1,571 @@
+aoe1: text as Windows' GDI draws it, compared pixel by pixel with the game under Wine (aoe1-on-browser, 2026-12-14).
+pcrecomp patches for upstream, applied to win32hle's copy by native.mk and web.mk:
+ 0012 a host can register a font file (the disc's fonts), its bold face told from its style name;
+ 0013 tmHeight, ascent and descent as GDI gives them (VDMX, else OS/2 win metrics): the scenario list showed 17 rows where Windows shows 15;
+ 0014 no smoothing on a palettised DC: the game is 8bpp, and grey ink cut at half was thin and misshapen;
+ 0015 glyphs placed at their device advances (hdmx, else FreeType's hinted ones) and synthetic bold as GDI makes it
+      (outline grown by ppem/24, a pixel more per glyph): the Copperplate buttons, "GAME PAUSED".
+FreeType itself is needed for 0015 (pkg-config freetype2; emscripten's port).
+
+diff --git a/patches/pcrecomp/0012-win32hle-host-can-add-a-font-file.patch b/patches/pcrecomp/0012-win32hle-host-can-add-a-font-file.patch
+new file mode 100644
+index 0000000..adb1bd9
+--- /dev/null
++++ b/patches/pcrecomp/0012-win32hle-host-can-add-a-font-file.patch
+@@ -0,0 +1,92 @@
++--- a/runtime/win32hle/gdidc.c
+++++ b/runtime/win32hle/gdidc.c
++@@ -160,7 +160,7 @@
++  * CreateScalableFontResourceA made): face name and TrueType file. A game
++  * that ships its face (Civilization III's Lucida Sans) gets it by name. */
++ #define MAX_ADDED 16
++-static struct { char family[64], path[512]; } g_added[MAX_ADDED];
+++static struct { char family[64], path[512]; int bold; } g_added[MAX_ADDED];
++ static int g_nadded;
++ static struct { char fot[260], ttf[512]; } g_fot[MAX_ADDED];
++ static int g_nfot;
++@@ -182,33 +182,44 @@
++     snprintf(g_fot[g_nfot++].fot, sizeof g_fot[0].fot, "%s", fot);
++     RET(1, 4);
++ }
+++/* Adds the face in a host TrueType file, as AddFontResourceA does for a guest one: 1 when it has one (or had it
+++ * already), 0 when not. Also for a host that installs a game's fonts before it runs, as its setup did on Windows. */
+++int hle_font_add(const char *path) {
+++    for (int i = 0; i < g_nadded; i++) if (!strcmp(g_added[i].path, path)) return 1;   /* added already */
+++    if (!TTF_WasInit() && TTF_Init() != 0) return 0;
+++    TTF_Font *f = open_font(path, 12);
+++    const char *family = f ? TTF_FontFaceFamilyName(f) : NULL;
+++    int ok = family != NULL;
+++    if (family && g_nadded < MAX_ADDED) {
+++        const char *style = TTF_FontFaceStyleName(f);
+++        snprintf(g_added[g_nadded].family, sizeof g_added[0].family, "%s", family);
+++        g_added[g_nadded].bold = style && strstr(style, "Bold") != NULL;
+++        snprintf(g_added[g_nadded++].path, sizeof g_added[0].path, "%s", path);
+++        fprintf(stderr, "[gdi] font \"%s\" %s from %s\n", family, style ? style : "", path);
+++    }
+++    if (f) TTF_CloseFont(f);
+++    if (!ok) fprintf(stderr, "[gdi] no font in %s (%s)\n", path, TTF_GetError());
+++    return ok;
+++}
++ static void g_AddFontResourceA(void) {
++     const char *name = ASTR(0), *path = NULL;
++     char host[512];
++     if (!name) RET(0, 1);
++     for (int i = 0; i < g_nfot; i++) if (!strcasecmp(g_fot[i].fot, name)) path = g_fot[i].ttf;
++     if (!path && hle_host_path(name, host, sizeof host)) path = host;
++-    for (int i = 0; path && i < g_nadded; i++) if (!strcmp(g_added[i].path, path)) RET(1, 1);   /* added already */
++-    if (!path || (!TTF_WasInit() && TTF_Init() != 0)) {
+++    if (!path) {
++         fprintf(stderr, "[gdi] AddFontResourceA(\"%s\"): no such file\n", name);
++         RET(0, 1);
++     }
++-    TTF_Font *f = open_font(path, 12);
++-    const char *family = f ? TTF_FontFaceFamilyName(f) : NULL;
++-    if (family && g_nadded < MAX_ADDED) {
++-        snprintf(g_added[g_nadded].family, sizeof g_added[0].family, "%s", family);
++-        snprintf(g_added[g_nadded++].path, sizeof g_added[0].path, "%s", path);
++-        fprintf(stderr, "[gdi] font \"%s\" from %s\n", family, path);
++-    }
++-    if (f) TTF_CloseFont(f);
++-    if (!family) fprintf(stderr, "[gdi] AddFontResourceA(\"%s\"): no font in %s (%s)\n", name, path, TTF_GetError());
++-    RET(family ? 1u : 0u, 1);
+++    RET(hle_font_add(path) ? 1u : 0u, 1);
++ }
++ static void g_RemoveFontResourceA(void) { RET(1, 1); }
++ 
++ const char *hle_font_file(const char *face, int bold, int italic) {
++     static char path[512];
++-    for (int i = 0; i < g_nadded; i++) if (!strcasecmp(g_added[i].family, face)) return g_added[i].path;   /* ponytail: one file per face, its style whatever bold asks */
+++    /* an added face: the file of the weight asked for when there is one (Arial and Arial Bold), else any */
+++    for (int i = 0; i < g_nadded; i++) if (!strcasecmp(g_added[i].family, face) && g_added[i].bold == !!bold) return g_added[i].path;
+++    for (int i = 0; i < g_nadded; i++) if (!strcasecmp(g_added[i].family, face)) return g_added[i].path;
++     const char *family = "Liberation Sans", *style = bold && italic ? "Bold Italic" : bold ? "Bold" : italic ? "Italic" : "Regular";
++     if (!strncasecmp(face, "Times", 5) || !strcasecmp(face, "MS Serif") || !strcasecmp(face, "Georgia")) family = "Liberation Serif";
++     else if (!strncasecmp(face, "Courier", 7) || !strcasecmp(face, "Fixedsys") || !strcasecmp(face, "Terminal")) family = "Liberation Mono";
++@@ -268,9 +279,9 @@
++      * FreeType does only for monochrome. */
++     TTF_SetFontHinting(f->ttf, f->crisp ? TTF_HINTING_MONO : TTF_HINTING_NORMAL);
++     TTF_SetFontKerning(f->ttf, 0);                       /* GDI's TextOut does not kern */
++-    int one_face = 0;                                    /* a game's own font, one file for every style */
++-    for (int i = 0; i < g_nadded; i++) one_face |= file == g_added[i].path;
++-    f->synth_bold = one_face && f->weight >= 600;        /* bold and italic as Windows makes them */
+++    int one_face = 0, file_bold = 0;                     /* a game's own font, one file for every style */
+++    for (int i = 0; i < g_nadded; i++) if (file == g_added[i].path) one_face = 1, file_bold = g_added[i].bold;
+++    f->synth_bold = one_face && f->weight >= 600 && !file_bold;   /* bold and italic as Windows makes them, unless the file is bold */
++     TTF_SetFontStyle(f->ttf, (one_face && f->italic ? TTF_STYLE_ITALIC : 0) | (f->underline ? TTF_STYLE_UNDERLINE : 0));
++     return f->ttf;
++ }
++--- a/runtime/win32hle/win32hle.h
+++++ b/runtime/win32hle/win32hle.h
++@@ -411,6 +411,7 @@
++ #define HLE_DD_MAX_MODES 32
++ int  hle_dd_modes(int dw, int dh, int (*out)[2]);
++ const char *hle_font_file(const char *face, int bold, int italic);   /* a TrueType file for a Windows face (gdidc.c) */
+++int hle_font_add(const char *host_path);   /* add a TrueType file's face, as AddFontResourceA (gdidc.c) */
++ extern const win32hle_shim win32hle_advapi32[];       /* the registry; COMCTL32, VERSION, SHELL32 */
++ /* The registry (advapi32.c), in memory: seeded by the host, optionally saved
++  * to a file on every write. Roots are the HKEY_ values (HKLM 0x80000002). */
+diff --git a/patches/pcrecomp/0013-win32hle-gdi-text-metrics-as-windows.patch b/patches/pcrecomp/0013-win32hle-gdi-text-metrics-as-windows.patch
+new file mode 100644
+index 0000000..0119d88
+--- /dev/null
++++ b/patches/pcrecomp/0013-win32hle-gdi-text-metrics-as-windows.patch
+@@ -0,0 +1,133 @@
++--- a/runtime/win32hle/gdidc.c
+++++ b/runtime/win32hle/gdidc.c
++@@ -41,7 +41,9 @@
++ static dc_t g_dc[MAX_DC], g_saved[MAX_DC];
++ #define DC_BASE 0x0DC10000u
++ 
++-typedef struct { int used; int height, width, weight, italic, quality; char face[32]; TTF_Font *ttf; int crisp, synth_bold, underline; } font_t;
+++typedef struct { int used; int height, width, weight, italic, quality; char face[32]; TTF_Font *ttf; int crisp, synth_bold, underline;
+++                 int wasc, wdesc, sdl_asc;               /* GDI's ascent and descent (win_metrics); SDL_ttf's ascent, where its glyphs hang */
+++} font_t;
++ #define MAX_FONTS 1024                    /* Civilization III: 37 sizes in each of 8 styles */
++ static font_t g_font[MAX_FONTS];
++ #define FONT_BASE 0x0DF10000u
++@@ -131,6 +133,56 @@
++     if (i < 0) return TTF_OpenFont(path, size);
++     return TTF_OpenFontRW(SDL_RWFromConstMem(g_font_files[i].data, (int)g_font_files[i].n), 1, size);
++ }
+++/* The ascent and descent GDI gives a TrueType face at ppem pixels, as Windows (and Wine's GDI) work them out: the
+++ * 'VDMX' table's yMax / -yMin for that size, for the 1:1 aspect ratio, when the font has one (Arial and Times New Roman
+++ * do); else OS/2's usWinAscent / usWinDescent scaled and rounded. SDL_ttf's own come from 'hhea', rounded otherwise:
+++ * Arial at 13 px is 13 + 3 to GDI and 12 + 2 to SDL_ttf, and a list that spaces its rows by tmHeight (Age of Empires'
+++ * scenario list) fits two rows more. 0 when the file says neither. */
+++static int win_metrics(const char *path, int ppem, int *asc, int *desc) {
+++    int i = font_data(path);
+++    if (i < 0 || ppem <= 0) return 0;
+++    const uint8_t *p = (const uint8_t *)g_font_files[i].data;
+++    long n = g_font_files[i].n;
+++#define U16(o) ((uint32_t)p[o] << 8 | p[(o) + 1])
+++#define S16(o) ((int16_t)U16(o))
+++#define U32(o) (U16(o) << 16 | U16((o) + 2))
+++    if (n < 12) return 0;
+++    long vdmx = 0, os2 = 0, head = 0;
+++    for (uint32_t k = 0, nt = U16(4); k < nt && 12 + 16 * (long)k + 16 <= n; k++) {
+++        const uint8_t *tag = p + 12 + 16 * k;
+++        long off = (long)U32(12 + 16 * k + 8);
+++        if (!memcmp(tag, "VDMX", 4)) vdmx = off;
+++        else if (!memcmp(tag, "OS/2", 4)) os2 = off;
+++        else if (!memcmp(tag, "head", 4)) head = off;
+++    }
+++    if (vdmx && vdmx + 6 <= n) {
+++        uint32_t nratios = U16(vdmx + 4);
+++        for (uint32_t r = 0; r < nratios && vdmx + 6 + 4 * (long)nratios + 2 * (long)r + 2 <= n; r++) {
+++            long ro = vdmx + 6 + 4 * (long)r;
+++            uint32_t xr = p[ro + 1], ys = p[ro + 2], ye = p[ro + 3];
+++            if (xr && !(xr <= ye && xr >= ys)) continue;       /* not 1:1 (0 = every ratio) */
+++            long g = vdmx + (long)U16(vdmx + 6 + 4 * (long)nratios + 2 * (long)r);
+++            if (g + 4 > n) break;
+++            for (uint32_t k = 0, recs = U16(g); k < recs && g + 4 + 6 * (long)k + 6 <= n; k++)
+++                if ((int)U16(g + 4 + 6 * k) == ppem) {
+++                    *asc = S16(g + 4 + 6 * k + 2), *desc = -S16(g + 4 + 6 * k + 4);
+++                    return 1;
+++                }
+++            break;                                         /* the first 1:1 group only, as GDI */
+++        }
+++    }
+++    if (os2 && head && os2 + 78 <= n && head + 20 <= n) {
+++        uint32_t upem = U16(head + 18);
+++        if (!upem) return 0;
+++        *asc = (int)((U16(os2 + 74) * (uint32_t)ppem * 2 + upem) / (2 * upem));     /* rounded */
+++        *desc = (int)((U16(os2 + 76) * (uint32_t)ppem * 2 + upem) / (2 * upem));
+++        return 1;
+++    }
+++    return 0;
+++#undef U16
+++#undef S16
+++#undef U32
+++}
++ /* Whether Windows smooths this face at this size: its 'gasp' table says,
++  * range by range (GASP_DOGRAY); with none, it does. Civilization III's
++  * Lucida Sans says no from 9 to 22 px, and its menus are drawn crisp. */
++@@ -269,6 +321,10 @@
++      * plus descent), which for these faces is about 1.15 em. */
++     int em = f->height < 0 ? -f->height : f->height > 0 ? f->height * 87 / 100 : 11;
++     f->ttf = open_font(file, em > 0 ? em : 11);
+++    if (f->ttf) {
+++        f->sdl_asc = TTF_FontAscent(f->ttf);
+++        if (!win_metrics(file, em > 0 ? em : 11, &f->wasc, &f->wdesc)) f->wasc = f->sdl_asc, f->wdesc = -TTF_FontDescent(f->ttf);
+++    }
++     /* Windows never smooths a raster font, and these three are only ever
++      * raster: a program that reads its label pixels back (eJay 2's sample
++      * blocks, in Small Fonts) expects exactly the text colour or not. */
++@@ -633,10 +689,11 @@
++         if (n >= (int)sizeof buf) n = sizeof buf - 1;
++         memcpy(buf, APTR(1), (size_t)n), buf[n] = 0;
++         TTF_SizeText(t, buf, &w, &h);
+++        h = f->wasc + f->wdesc;                          /* GDI's cell height (tmHeight), not SDL_ttf's */
++         w = scaled(w, hscale(f, t));
++         if (f->synth_bold) w += n;                       /* a pixel more per character */
++     } else if (t) {
++-        w = 0, h = TTF_FontHeight(t);
+++        w = 0, h = f->wasc + f->wdesc;
++     }
++     if (A32(3)) MEM32(A32(3)) = (uint32_t)w, MEM32(A32(3) + 4) = (uint32_t)h;
++     RET(1, 4);
++@@ -648,7 +705,7 @@
++     uint32_t m = A32(1);
++     if (!m) RET(0, 2);
++     memset(hle_ptr(m), 0, 56);
++-    int asc = t ? TTF_FontAscent(t) : 10, desc = t ? -TTF_FontDescent(t) : 3, ave = 6, max = 12;
+++    int asc = t ? f->wasc : 10, desc = t ? f->wdesc : 3, ave = 6, max = 12;
++     if (t) { int w; TTF_SizeText(t, "x", &ave, &w); TTF_SizeText(t, "W", &max, &w); }
++     if (f->width > 0) max = scaled(max, hscale(f, t)), ave = f->width;
++     int em = f->height < 0 ? -f->height : f->height > 0 ? f->height * 87 / 100 : 11, bold = f->synth_bold;
++@@ -805,8 +862,9 @@
++     int x = (int)A32(1) - d->wox + d->vox, y = (int)A32(2) - d->woy + d->voy;
++     if ((d->align & 6) == 6) x -= iw / 2;                /* TA_CENTER */
++     else if (d->align & 2) x -= iw;                      /* TA_RIGHT */
++-    if ((d->align & 24) == 24) y -= TTF_FontAscent(t);   /* TA_BASELINE */
++-    else if (d->align & 8) y -= ih;                      /* TA_BOTTOM */
+++    if ((d->align & 24) == 24) y -= f->wasc;             /* TA_BASELINE */
+++    else if (d->align & 8) y -= f->wasc + f->wdesc;      /* TA_BOTTOM */
+++    y += f->wasc - f->sdl_asc;                           /* SDL_ttf's ink hangs from its own ascent: on GDI's baseline */
++     uint32_t fg = pack(d, d->text), bg = pack(d, d->bk);
++     for (int j = 0; j < ih; j++) {
++         int py = y + j;
++@@ -873,7 +931,7 @@
++     clean[clen] = '\0';
++ 
++     float sx = ttf ? hscale(f, ttf) : 1.0f;
++-    int line_h = ttf ? TTF_FontHeight(ttf) : 13;
+++    int line_h = ttf ? f->wasc + f->wdesc : 13;          /* GDI's tmHeight */
++     if (line_h < 1) line_h = 13;
++     int rect_w = (l && r) ? (*r - *l) : 0;
++ 
++@@ -1001,7 +1059,7 @@
++         int lx = rl;
++         if (fmt & DT_CENTER_F) lx = rl + ((rr - rl) - lw[k]) / 2;
++         else if (fmt & DT_RIGHT_F) lx = rr - lw[k];
++-        int ly = base_y + k * line_h;
+++        int ly = base_y + k * line_h + f->wasc - f->sdl_asc;   /* on GDI's baseline */
++         for (int j = 0; j < ih; j++) {
++             int py = ly - oy + j;
++             if (py < ct || py >= cb) continue;
+diff --git a/patches/pcrecomp/0014-win32hle-text-on-a-palettised-dc-is-monochrome.patch b/patches/pcrecomp/0014-win32hle-text-on-a-palettised-dc-is-monochrome.patch
+new file mode 100644
+index 0000000..8ff1219
+--- /dev/null
++++ b/patches/pcrecomp/0014-win32hle-text-on-a-palettised-dc-is-monochrome.patch
+@@ -0,0 +1,82 @@
++--- a/runtime/win32hle/gdidc.c
+++++ b/runtime/win32hle/gdidc.c
++@@ -43,6 +43,7 @@
++ 
++ typedef struct { int used; int height, width, weight, italic, quality; char face[32]; TTF_Font *ttf; int crisp, synth_bold, underline;
++                  int wasc, wdesc, sdl_asc;               /* GDI's ascent and descent (win_metrics); SDL_ttf's ascent, where its glyphs hang */
+++                 int mono;                               /* drawn crisp now: crisp, or for an 8bpp DC (ttf_dc) */
++ } font_t;
++ #define MAX_FONTS 1024                    /* Civilization III: 37 sizes in each of 8 styles */
++ static font_t g_font[MAX_FONTS];
++@@ -334,6 +335,7 @@
++     /* Crisp text is hinted fully, as GDI hints it, advances included: what
++      * FreeType does only for monochrome. */
++     TTF_SetFontHinting(f->ttf, f->crisp ? TTF_HINTING_MONO : TTF_HINTING_NORMAL);
+++    f->mono = f->crisp;
++     TTF_SetFontKerning(f->ttf, 0);                       /* GDI's TextOut does not kern */
++     int one_face = 0, file_bold = 0;                     /* a game's own font, one file for every style */
++     for (int i = 0; i < g_nadded; i++) if (file == g_added[i].path) one_face = 1, file_bold = g_added[i].bold;
++@@ -342,6 +344,18 @@
++     return f->ttf;
++ }
++ 
+++/* The font as drawn on this DC. Windows smooths text only where the display has more than 256 colours: on a
+++ * palettised DC (Age of Empires draws everything at 8bpp) every face is drawn monochrome, hinted for it, whatever its
+++ * 'gasp' table and the quality asked say. Grey ink cut at half is thinner and shaped otherwise. A DC with no surface
+++ * of its own measures as the screen draws. */
+++static TTF_Font *ttf_dc(const dc_t *d, font_t *f) {
+++    TTF_Font *t = ttf_of(f);
+++    if (!t) return NULL;
+++    int bpp = d && d->bpp ? d->bpp : g_win_bpp, mono = f->crisp || bpp == 8;
+++    if (mono != f->mono) TTF_SetFontHinting(t, mono ? TTF_HINTING_MONO : TTF_HINTING_NORMAL), f->mono = mono;
+++    return t;
+++}
+++
++ static void g_CreateFontA(void) {                        /* (h, w, esc, orient, weight, italic, underline, strike, charset, out, clip, quality, pitch, face) */
++     for (int i = 0; i < MAX_FONTS; i++)
++         if (!g_font[i].used) {
++@@ -682,7 +696,7 @@
++ static void g_GetTextExtentPoint32A(void) {              /* (hdc, text, n, &SIZE) */
++     dc_t *d = DC(A32(0));
++     font_t *f = FONT(d ? d->font : SYSTEM_FONT);
++-    TTF_Font *t = ttf_of(f);
+++    TTF_Font *t = ttf_dc(d, f);
++     int n = (int)A32(2), w = 6 * n, h = 13;
++     if (t && n > 0) {
++         char buf[1024];
++@@ -701,7 +715,7 @@
++ static void g_GetTextMetricsA(void) {                    /* TEXTMETRICA */
++     dc_t *d = DC(A32(0));
++     font_t *f = FONT(d ? d->font : SYSTEM_FONT);
++-    TTF_Font *t = ttf_of(f);
+++    TTF_Font *t = ttf_dc(d, f);
++     uint32_t m = A32(1);
++     if (!m) RET(0, 2);
++     memset(hle_ptr(m), 0, 56);
++@@ -800,7 +814,7 @@
++ }
++ static SDL_Surface *render(const font_t *f, TTF_Font *t, const char *s) {
++     SDL_Color white = { 255, 255, 255, 255 };
++-    return f->crisp ? TTF_RenderText_Solid(t, s, white) : TTF_RenderText_Blended(t, s, white);
+++    return f->mono ? TTF_RenderText_Solid(t, s, white) : TTF_RenderText_Blended(t, s, white);
++ }
++ /* The ink stretched or squeezed across to a width of nw, each new column
++  * the average of the old ones it covers. */
++@@ -846,7 +860,7 @@
++     int n = (int)A32(4);
++     if (!d || !d->px || n <= 0 || (d->bpp != 8 && d->bpp != 16 && d->bpp != 32)) RET(1, 5);
++     font_t *f = FONT(d->font);
++-    TTF_Font *t = ttf_of(f);
+++    TTF_Font *t = ttf_dc(d, f);
++     if (!t) RET(1, 5);
++     char buf[1024];
++     if (n >= (int)sizeof buf) n = sizeof buf - 1;
++@@ -914,7 +928,7 @@
++ 
++     dc_t *d = DC(hdc);
++     font_t *f = FONT(d ? d->font : SYSTEM_FONT);
++-    TTF_Font *ttf = ttf_of(f);
+++    TTF_Font *ttf = ttf_dc(d, f);
++ 
++     char clean[2048];
++     int clen = 0;
+diff --git a/patches/pcrecomp/0015-win32hle-text-laid-out-as-gdi.patch b/patches/pcrecomp/0015-win32hle-text-laid-out-as-gdi.patch
+new file mode 100644
+index 0000000..0f993d9
+--- /dev/null
++++ b/patches/pcrecomp/0015-win32hle-text-laid-out-as-gdi.patch
+@@ -0,0 +1,203 @@
++--- a/runtime/win32hle/gdidc.c
+++++ b/runtime/win32hle/gdidc.c
++@@ -21,6 +21,14 @@
++ #include <unistd.h>
++ #include <SDL2/SDL.h>
++ #include <SDL2/SDL_ttf.h>
+++#if defined(__has_include)
+++#if __has_include(<ft2build.h>)
+++#include <ft2build.h>
+++#include FT_FREETYPE_H
+++#include FT_OUTLINE_H
+++#define HLE_FREETYPE 1                                   /* text laid out and synthetic bold made as GDI does (ft_ink) */
+++#endif
+++#endif
++ #include "win32hle.h"
++ 
++ #define TRANSPARENT 1
++@@ -44,6 +52,9 @@
++ typedef struct { int used; int height, width, weight, italic, quality; char face[32]; TTF_Font *ttf; int crisp, synth_bold, underline;
++                  int wasc, wdesc, sdl_asc;               /* GDI's ascent and descent (win_metrics); SDL_ttf's ascent, where its glyphs hang */
++                  int mono;                               /* drawn crisp now: crisp, or for an 8bpp DC (ttf_dc) */
+++                 int em; const char *file; void *ft;     /* the pixel size and file it was opened at; FreeType's face of it (ft_ink) */
+++                 const uint8_t *hdmx;                    /* the 'hdmx' widths for that size, by glyph, if the font has them */
+++                 int styled;                             /* italic or underline put on by SDL_ttf: SDL_ttf draws it */
++ } font_t;
++ #define MAX_FONTS 1024                    /* Civilization III: 37 sizes in each of 8 styles */
++ static font_t g_font[MAX_FONTS];
++@@ -322,6 +333,7 @@
++      * plus descent), which for these faces is about 1.15 em. */
++     int em = f->height < 0 ? -f->height : f->height > 0 ? f->height * 87 / 100 : 11;
++     f->ttf = open_font(file, em > 0 ? em : 11);
+++    f->em = em > 0 ? em : 11, f->file = file;
++     if (f->ttf) {
++         f->sdl_asc = TTF_FontAscent(f->ttf);
++         if (!win_metrics(file, em > 0 ? em : 11, &f->wasc, &f->wdesc)) f->wasc = f->sdl_asc, f->wdesc = -TTF_FontDescent(f->ttf);
++@@ -341,6 +353,7 @@
++     for (int i = 0; i < g_nadded; i++) if (file == g_added[i].path) one_face = 1, file_bold = g_added[i].bold;
++     f->synth_bold = one_face && f->weight >= 600 && !file_bold;   /* bold and italic as Windows makes them, unless the file is bold */
++     TTF_SetFontStyle(f->ttf, (one_face && f->italic ? TTF_STYLE_ITALIC : 0) | (f->underline ? TTF_STYLE_UNDERLINE : 0));
+++    f->styled = (one_face && f->italic) || f->underline;
++     return f->ttf;
++ }
++ 
++@@ -515,7 +528,10 @@
++     if (h >= FONT_BASE && h - FONT_BASE < MAX_FONTS && g_font[h - FONT_BASE].used) {
++         font_t *f = &g_font[h - FONT_BASE];
++         if (f->ttf) TTF_CloseFont(f->ttf);
++-        f->used = 0, f->ttf = NULL;
+++#ifdef HLE_FREETYPE
+++        if (f->ft) FT_Done_Face((FT_Face)f->ft);
+++#endif
+++        f->used = 0, f->ttf = NULL, f->ft = NULL;
++         RET(1, 1);
++     }
++     gobj_t *o = GOBJ(h);
++@@ -693,6 +709,7 @@
++ }
++ static int scaled(int w, float sx) { return sx == 1.0f ? w : (int)((float)w * sx + 0.5f); }
++ 
+++static int text_w(font_t *f, TTF_Font *t, const char *buf, int n);
++ static void g_GetTextExtentPoint32A(void) {              /* (hdc, text, n, &SIZE) */
++     dc_t *d = DC(A32(0));
++     font_t *f = FONT(d ? d->font : SYSTEM_FONT);
++@@ -702,7 +719,8 @@
++         char buf[1024];
++         if (n >= (int)sizeof buf) n = sizeof buf - 1;
++         memcpy(buf, APTR(1), (size_t)n), buf[n] = 0;
++-        TTF_SizeText(t, buf, &w, &h);
+++        w = text_w(f, t, buf, n);
+++        if (w < 0) w = 6 * n;
++         h = f->wasc + f->wdesc;                          /* GDI's cell height (tmHeight), not SDL_ttf's */
++         w = scaled(w, hscale(f, t));
++         if (f->synth_bold) w += n;                       /* a pixel more per character */
++@@ -834,10 +852,107 @@
++     free(ink);
++     return out;
++ }
++-static uint8_t *text_ink(const font_t *f, TTF_Font *t, const char *buf, int n, int *iw, int *ih) {
++-    int w, h;
++-    if (TTF_SizeText(t, buf, &w, &h) != 0) return NULL;
+++#ifdef HLE_FREETYPE
+++/* Text as GDI lays it out (and Wine, on FreeType): each glyph at the pen plus its left bearing, the pen moved on by
+++ * the glyph's advance in whole pixels (ft_adv). SDL_ttf places its glyphs otherwise, a pixel off here and there (Age
+++ * of Empires' "Stone Age", Arial Bold at 13 px). SDL_ttf still draws what FreeType alone does not
+++ * here, a style (italic or underline) put on a face (ft_ok).
+++ * Bold made from a face that has none, as Windows makes it and Wine copies (win32u/freetype.c, get_bold_glyph_outline):
+++ * the outline grown by ppem/24 pixels, every way, then rasterised, and each advance a pixel more. Overstriking the
+++ * regular glyph a pixel to the right, the fallback, leaves the strokes thinner and the horizontals as they were: Age
+++ * of Empires' Copperplate Gothic Light, asked for at weight 700 in every button.
+++ * The ink's baseline is at SDL_ttf's ascent, as the callers place it; NULL if FreeType fails, and SDL_ttf draws. */
+++static FT_Face ft_face(font_t *f) {
+++    static FT_Library lib;
+++    if (!lib && FT_Init_FreeType(&lib)) return NULL;
+++    FT_Face face = (FT_Face)f->ft;
+++    if (!face) {
+++        int i = font_data(f->file);
+++        if (i < 0 || FT_New_Memory_Face(lib, (const FT_Byte *)g_font_files[i].data, g_font_files[i].n, 0, &face)) return NULL;
+++        if (FT_Set_Pixel_Sizes(face, 0, (FT_UInt)f->em)) { FT_Done_Face(face); return NULL; }
+++        f->ft = face;
+++        const uint8_t *p = (const uint8_t *)g_font_files[i].data;
+++        long n = g_font_files[i].n;
+++#define U16(o) ((uint32_t)p[o] << 8 | p[(o) + 1])
+++#define U32(o) (U16(o) << 16 | U16((o) + 2))
+++        for (uint32_t k = 0, nt = n >= 12 ? U16(4) : 0; k < nt && 12 + 16 * (long)k + 16 <= n; k++) {
+++            if (memcmp(p + 12 + 16 * k, "hdmx", 4)) continue;
+++            long o = (long)U32(12 + 16 * k + 8);
+++            if (o + 8 > n) break;
+++            uint32_t nrec = U16(o + 2), size = U32(o + 4);
+++            for (uint32_t r = 0; r < nrec && o + 8 + (long)(r + 1) * size <= n; r++)
+++                if (p[o + 8 + (long)r * size] == f->em && size >= 2 + (uint32_t)face->num_glyphs) f->hdmx = p + o + 8 + (long)r * size + 2;
+++        }
+++#undef U16
+++#undef U32
+++    }
+++    return face;
+++}
+++static int ft_load(font_t *f, FT_Face face, char c) {
+++    return FT_Load_Char(face, (uint8_t)c, FT_LOAD_NO_BITMAP | (f->mono ? FT_LOAD_TARGET_MONO : FT_LOAD_TARGET_NORMAL));
+++}
+++/* The loaded glyph's advance in whole pixels as Windows' rasteriser gives it: the font's 'hdmx' record of it for this
+++ * size, which is that, where the font has one (Arial: Bold's 'e' at 13 px is 8, unhinted 7.23); else FreeType's
+++ * hinted advance. (Wine rounds the unhinted advance instead, a pixel narrower in places.) */
+++static int ft_adv(font_t *f, FT_Face face, char c) {
+++    if (f->hdmx) {
+++        FT_UInt g = FT_Get_Char_Index(face, (uint8_t)c);
+++        if (g < (FT_UInt)face->num_glyphs) return f->hdmx[g];
+++    }
+++    return (int)((face->glyph->advance.x + 32) >> 6);
+++}
+++static int ft_ok(font_t *f, TTF_Font *t) { (void)t; return f->file && !f->styled; }
+++static uint8_t *ft_ink(font_t *f, const char *buf, int n, int iw, int ih) {
+++    FT_Face face = ft_face(f);
+++    if (!face) return NULL;
+++    uint8_t *ink = (uint8_t *)calloc((size_t)iw * ih + 1, 1);
+++    FT_Pos strength = ((FT_Pos)f->em * 64 + 12) / 24;
+++    for (int k = 0, pen = 0; k < n; k++) {
+++        if (ft_load(f, face, buf[k])) continue;
+++        FT_GlyphSlot g = face->glyph;
+++        if (f->synth_bold && g->format == FT_GLYPH_FORMAT_OUTLINE) FT_Outline_Embolden(&g->outline, strength);
+++        if (FT_Render_Glyph(g, f->mono ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) continue;
+++        const FT_Bitmap *b = &g->bitmap;
+++        int x0 = pen + g->bitmap_left, y0 = f->sdl_asc - g->bitmap_top;
+++        for (int y = 0; y < (int)b->rows; y++)
+++            for (int x = 0; x < (int)b->width; x++) {
+++                int px = x0 + x, py = y0 + y, a;
+++                if (px < 0 || px >= iw || py < 0 || py >= ih) continue;
+++                const uint8_t *row = b->buffer + (ptrdiff_t)y * b->pitch;
+++                a = b->pixel_mode == FT_PIXEL_MODE_MONO ? (row[x >> 3] >> (7 - (x & 7)) & 1) * 255 : row[x];
+++                if (a > ink[py * iw + px]) ink[py * iw + px] = (uint8_t)a;
+++            }
+++        pen += ft_adv(f, face, buf[k]) + (f->synth_bold ? 1 : 0);
+++    }
+++    return ink;
+++}
+++#endif
+++/* The width of a line before scaling, the extra pixel a synthetic bold glyph advances left out: the sum of the glyphs'
+++ * advances (ft_adv), as ft_ink lays them out and GDI measures them (SDL_ttf sums its own otherwise, and a game that
+++ * centres by it puts the text off), or SDL_ttf's where SDL_ttf draws. */
+++static int text_w(font_t *f, TTF_Font *t, const char *buf, int n) {
+++#ifdef HLE_FREETYPE
+++    FT_Face face = ft_ok(f, t) ? ft_face(f) : NULL;
+++    if (face) {
+++        int w = 0;
+++        for (int k = 0; k < n; k++) if (!ft_load(f, face, buf[k])) w += ft_adv(f, face, buf[k]);
+++        return w;
+++    }
+++#endif
+++    int w = 0, h;
+++    (void)n;
+++    return TTF_SizeText(t, buf, &w, &h) ? -1 : w;
+++}
+++static uint8_t *text_ink(font_t *f, TTF_Font *t, const char *buf, int n, int *iw, int *ih) {
+++    int w = text_w(f, t, buf, n), h = TTF_FontHeight(t);
+++    if (w < 0) return NULL;
++     *iw = w + (f->synth_bold ? n + 1 : 0), *ih = h;
+++#ifdef HLE_FREETYPE
+++    if (ft_ok(f, t)) {
+++        uint8_t *ink = ft_ink(f, buf, n, *iw, *ih);
+++        if (ink) return ink;
+++    }
+++#endif
++     uint8_t *ink = (uint8_t *)calloc((size_t)*iw * *ih + 1, 1);
++     if (!f->synth_bold) {
++         SDL_Surface *s = render(f, t, buf);
++@@ -898,15 +1013,15 @@
++     RET(1, 5);
++ }
++ 
++-static int dt_measure(const font_t *f, TTF_Font *ttf, float sx, const char *s, int len) {
+++static int dt_measure(font_t *f, TTF_Font *ttf, float sx, const char *s, int len) {
++     if (len <= 0) return 0;
++     if (!ttf) return len * 6;
++     char tmp[1024];
++     int n = len < (int)sizeof(tmp) - 1 ? len : (int)sizeof(tmp) - 1;
++     memcpy(tmp, s, (size_t)n);
++     tmp[n] = '\0';
++-    int w = 0, h = 0;
++-    if (TTF_SizeText(ttf, tmp, &w, &h) != 0) return len * 6;
+++    int w = text_w(f, ttf, tmp, n);
+++    if (w < 0) return len * 6;
++     return scaled(w, sx) + (f->synth_bold ? len : 0);
++ }
++ 
+diff --git a/tools/native/native.mk b/tools/native/native.mk
+index 7c7a488..d1f98c6 100644
+--- a/tools/native/native.mk
++++ b/tools/native/native.mk
+@@ -34,8 +34,8 @@ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/l
+            src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/widescreen.c \
+            src/net/dplay_net.c src/net/net_queue.c src/net/net_native.c
+ 
+-SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_ttf)
+-SDL_LIBS   := $(shell pkg-config --libs sdl2 SDL2_ttf)
++SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_ttf freetype2)
++SDL_LIBS   := $(shell pkg-config --libs sdl2 SDL2_ttf freetype2)
+ 
+ # The lift is 50 MB of C: -O1 keeps the build to minutes; hot paths get -O2 later.
+ GEN_OPT  ?= -O1
+diff --git a/tools/web/web.mk b/tools/web/web.mk
+index 4be766c..3f6138e 100644
+--- a/tools/web/web.mk
++++ b/tools/web/web.mk
+@@ -32,7 +32,7 @@ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/l
+            src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/widescreen.c src/web/web_fs.c \
+            src/net/dplay_net.c src/net/net_queue.c src/web/net_web.c
+ 
+-PORTS   := -sUSE_SDL=2 -sUSE_SDL_TTF=2 -sUSE_ZLIB=1
++PORTS   := -sUSE_SDL=2 -sUSE_SDL_TTF=2 -sUSE_FREETYPE=1 -sUSE_ZLIB=1
+ COMMON  := -g0 -fno-strict-aliasing -mtail-call -pthread -DRECOMP_FLAT_MEMORY $(PORTS) \
+            -I$(PC)/recomp32 -I$(PC)/win32hle -I$(GEN) -Ithird_party/pl_mpeg
+ GEN_OPT ?= -O1

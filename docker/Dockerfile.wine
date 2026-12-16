@@ -1,0 +1,7 @@
+# Wine, for running the disc's own Setup offline (docker/aoe1-setup.sh). Its windows are on a virtual screen (Xvfb):
+# xdotool presses the buttons. setup.sh builds it on demand as aoe1-wine and runs it with --network none.
+FROM debian:trixie-slim
+RUN dpkg --add-architecture i386 && apt-get update && apt-get install -y --no-install-recommends \
+      wine wine32:i386 xvfb xauth xdotool imagemagick procps \
+ && rm -rf /var/lib/apt/lists/*
+ENV WINEDEBUG=-all

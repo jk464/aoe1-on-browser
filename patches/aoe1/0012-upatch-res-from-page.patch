@@ -1,0 +1,334 @@
+aoe1: UPatch HD at any of its sizes, from the page's address (?res=WxH) (aoe1-on-browser)
+
+UPatch HD's 13 builds of EMPIRESX.EXE (1024x768 to 2560x1440) differ only in ~125 constants inside the same
+instructions: widths, heights, layout numbers. setup (docker/aoe1-upatch.sh) makes each one's EMPIRESX.UPM in
+upatch/<WxH>/ with a section .upvar listing where the builds differ, so one lift runs all of them:
+
+- tools/lift/lift_image.py: an instruction whose immediate (32 or 8 bits) or 8-bit displacement lies in .upvar
+  reads it from the mapped image (MEM32 / sign-extended MEM8) instead of the lifted build's value. It reports
+  how many, and any .upvar byte in a lifted instruction elsewhere (UPatch's: its "up10.bin" string, data the
+  lift also decodes, and decodes that start inside one of those instructions, which are filtered out).
+- src/linux/upatch.c: AOE1_RES picks upatch/<WxH>/ (else upatch.ini's Res=, setup's default): its UPM is the
+  image, its EMPIRESX.EXE is copied to the root when different (the file up.dll hashes), ResNum names it.
+- web/page.js: ?res=WxH sets AOE1_RES; a size the install lacks is refused with the list it has; the page's own
+  reloads for hosting and joining keep it.
+
+diff --git a/src/linux/main.c b/src/linux/main.c
+index 0d64f38..93c4c57 100644
+--- a/src/linux/main.c
++++ b/src/linux/main.c
+@@ -32,7 +32,7 @@ void cdaudio_register(const char *root);   /* cdaudio.c: the disc's music tracks
+ void dplay_net_install(void);      /* src/net/dplay_net.c: multiplayer over the relay */
+ void ddraw_debug_register(void);   /* ddraw_debug.c: AOE2_TRACE_BLT / AOE2_DUMP_SURFACES */
+ void upatch_register(void);        /* upatch.c: UPatch HD's up.dll (aoe1-on-browser patches/aoe1/0011) */
+-int  upatch_seed_registry(const char *root);
++int  upatch_seed_registry(const char *root, char *image, size_t n);
+ void widescreen_init(void);        /* widescreen.c: AOE2_RESOLUTION=WxH custom mode */
+ int  widescreen_base_width(void);
+ 
+@@ -135,7 +135,7 @@ int main(int argc, char **argv) {
+      * named EMPIRESX.EXE, the file beside it that up.dll hashes (upatch.c). */
+     char image[PATH_MAX + 32];
+     snprintf(image, sizeof image, "%s", exe);
+-    if (upatch_seed_registry(root)) snprintf(image, sizeof image, "%s/EMPIRESX.UPM", root);
++    upatch_seed_registry(root, image, sizeof image);   /* AOE1_RES (the page's ?res=) picks the build */
+     /* The SDL window DirectDraw presents into (pcrecomp screen.c). AOE2_HEADLESS=1: none. */
+     const char *hl = getenv("AOE2_HEADLESS");
+     if (hle_screen_open("Age of Empires: The Rise of Rome", 0, hl && !strcmp(hl, "1")) != 0)
+diff --git a/src/linux/upatch.c b/src/linux/upatch.c
+index 9c46f3f..74e4358 100644
+--- a/src/linux/upatch.c
++++ b/src/linux/upatch.c
+@@ -168,18 +168,72 @@ static const win32hle_shim upatch_shims[] = {
+ /* Before win32_gaps (which would answer them with failures). */
+ void upatch_register(void) { win32hle_register(upatch_shims); }
+ 
++/* UPatch's builds, by ResNum (its settings program's order); setup puts each in upatch/<WxH>/ (docker/aoe1-upatch.sh) */
++static const char *const up_res[] = { "1024x768", "1024x600", "1280x720", "1280x800", "1280x1024", "1360x768",
++                                      "1366x768", "1440x900", "1600x900", "1680x1050", "1920x1080", "1920x1200",
++                                      "2560x1440" };
++
++/* Whether files a and b hold the same bytes. */
++static int same_file(const char *a, const char *b) {
++    FILE *x = fopen(a, "rb"), *y = fopen(b, "rb");
++    int same = x && y;
++    char p[65536], q[65536];
++    size_t n, m;
++    while (same && (n = fread(p, 1, sizeof p, x)) > 0) same = (m = fread(q, 1, sizeof q, y)) == n && !memcmp(p, q, n);
++    if (same) same = fread(q, 1, 1, y) == 0;
++    if (x) fclose(x);
++    if (y) fclose(y);
++    return same;
++}
++
++static int copy_file(const char *from, const char *to) {
++    FILE *in = fopen(from, "rb"), *out = in ? fopen(to, "wb") : NULL;
++    char b[65536];
++    size_t n;
++    int ok = in && out;
++    while (ok && (n = fread(b, 1, sizeof b, in)) > 0) ok = fwrite(b, 1, n, out) == n;
++    if (in) fclose(in);
++    if (out && fclose(out)) ok = 0;
++    return ok;
++}
++
+ /* After the saved registry is loaded: UPatch's settings, as its installer and settings program write them. Returns
+- * whether UPatch is in (EMPIRESX.UPM and upatch.ini at the install root). */
+-int upatch_seed_registry(const char *root) {
+-    char p[4096];
++ * whether UPatch is in (EMPIRESX.UPM and upatch.ini at the install root), with image the file to run.
++ *
++ * The resolution: AOE1_RES (WxH; the page sets it from its address, ?res=), else upatch.ini's (setup's AOE1_RES).
++ * The builds differ only in constants the recompiled code reads from the image (patches/aoe1/0012), so any
++ * upatch/<WxH>/EMPIRESX.UPM runs; its EMPIRESX.EXE goes to the root, the file up.dll hashes, and ResNum names it. */
++int upatch_seed_registry(const char *root, char *image, size_t n) {
++    char p[4096], q[4096];
+     snprintf(p, sizeof p, "%s/EMPIRESX.UPM", root);
+     if (access(p, R_OK) != 0) return 0;
++    snprintf(image, n, "%s", p);
+     unsigned res = 0;
++    char dflt[32] = "";
+     snprintf(p, sizeof p, "%s/upatch.ini", root);
+     FILE *f = fopen(p, "r");
+     char line[128];
+-    while (f && fgets(line, sizeof line, f)) sscanf(line, "ResNum=%u", &res);
++    while (f && fgets(line, sizeof line, f)) sscanf(line, "ResNum=%u", &res), sscanf(line, "Res=%31[0-9x]", dflt);
+     if (f) fclose(f);
++    const char *want = getenv("AOE1_RES");
++    int pick = -1;
++    for (int i = 0; want && *want && i < (int)(sizeof up_res / sizeof *up_res); i++) if (!strcmp(up_res[i], want)) pick = i;
++    if (want && *want && pick < 0) fprintf(stderr, "[upatch] no %s build: UPatch HD has 1024x768 to 2560x1440\n", want);
++    for (int i = 0; pick < 0 && *dflt && i < (int)(sizeof up_res / sizeof *up_res); i++) if (!strcmp(up_res[i], dflt)) pick = i;
++    if (pick >= 0) {
++        snprintf(p, sizeof p, "%s/upatch/%s/EMPIRESX.UPM", root, up_res[pick]);
++        snprintf(q, sizeof q, "%s/upatch/%s/EMPIRESX.EXE", root, up_res[pick]);
++        if (access(p, R_OK) == 0 && access(q, R_OK) == 0) {
++            char exe[4096];
++            snprintf(exe, sizeof exe, "%s/EMPIRESX.EXE", root);
++            if (!same_file(q, exe) && !copy_file(q, exe))
++                fprintf(stderr, "[upatch] could not put the %s build's EMPIRESX.EXE at the root\n", up_res[pick]);
++            snprintf(image, n, "%s", p);
++            res = (unsigned)pick;
++        } else {
++            fprintf(stderr, "[upatch] %s is not in this install (upatch/); %s instead\n", up_res[pick], *dflt ? dflt : "its own");
++        }
++    }
+     /* up.dll refuses to start without screenshots/ ("Files missing or installation corrupted!"). It is empty in
+        the install, so the web page's manifest (files only) never brings it to the browser: make it here */
+     snprintf(p, sizeof p, "%s/screenshots", root);
+@@ -193,6 +247,7 @@ int upatch_seed_registry(const char *root) {
+     /* up.dll: the running exe must be <EXE Path>\EMPIRESX.EXE, compared by length, so no trailing backslash here
+      * (the exe is C:\EMPIRESX.EXE); and its files (data2\..., gamex\...) are opened relative to the current folder. */
+     hle_reg_set_string(HKLM, ROR_KEY, "EXE Path", "C:");
+-    fprintf(stderr, "[upatch] UPatch HD 1.2 R4, ResNum %u\n", res);
++    fprintf(stderr, "[upatch] UPatch HD 1.2 R4, ResNum %u (%s), %s\n", res,
++            res < sizeof up_res / sizeof *up_res ? up_res[res] : "?", image);
+     return 1;
+ }
+diff --git a/tools/lift/lift_image.py b/tools/lift/lift_image.py
+index eebcccd..2740041 100644
+--- a/tools/lift/lift_image.py
++++ b/tools/lift/lift_image.py
+@@ -229,6 +229,98 @@ lift32.Lifter._lift_instruction = _with_push_calls(lift32.Lifter._lift_instructi
+ lift32.Lifter._lift_instruction = _with_fisttp(lift32.Lifter._lift_instruction)
+ 
+ 
++# Constants read from the image (aoe1-on-browser patches/aoe1/0012). An exe with a section .upvar ('UPVR', count, then
++# (VA, length) pairs) comes in builds that differ only there: UPatch HD's 13 resolutions differ in ~125 immediates
++# (widths, heights, layout) of the same instructions (docker/aoe1-upatch-merge.py). An instruction whose immediate,
++# or 8-bit displacement, lies there reads it from the mapped image instead of the lifted build's value, so one
++# recompiled program runs every build: the host maps the one wanted.
++IMAGE_BYTES: set = set()        # the VAs .upvar lists
++IMAGE_SITES: dict = {}          # lifted instruction VA -> (what reads the image: "imm32", "imm8", "disp8"; its size)
++IMAGE_OTHER: set = set()        # lifted instructions differing elsewhere (opcode, ModRM): one lift cannot run both
++
++
++def image_varying(exe_path):
++    import pefile
++    pe = pefile.PE(exe_path, fast_load=True)
++    for s in pe.sections:
++        if s.Name.rstrip(b"\0") == b".upvar":
++            d = s.get_data()
++            if d[:4] != b"UPVR":
++                break
++            n = int.from_bytes(d[4:8], "little")
++            out = set()
++            for i in range(n):
++                va, ln = int.from_bytes(d[8 + 8 * i:12 + 8 * i], "little"), int.from_bytes(d[12 + 8 * i:16 + 8 * i], "little")
++                out.update(range(va, va + ln))
++            return out
++    return set()
++
++
++_CS = None
++
++
++def _cs_detail():
++    global _CS
++    if _CS is None:
++        from capstone import Cs, CS_ARCH_X86, CS_MODE_32
++        _CS = Cs(CS_ARCH_X86, CS_MODE_32)
++        _CS.detail = True
++    return _CS
++
++
++def _sext8(addr):
++    return f"((uint32_t)(int32_t)(int8_t)MEM8(0x{addr:08X}u))"
++
++
++def _with_image_constants(lift_instruction):
++    def wrapped(self, insn):
++        self._img_imm = self._img_disp = None
++        if IMAGE_BYTES and any(insn.address + k in IMAGE_BYTES for k in range(insn.size)):
++            hit = {insn.address + k for k in range(insn.size)} & IMAGE_BYTES
++            d = next(_cs_detail().disasm(bytes(insn.bytes), insn.address), None)   # the lift's own insn has no offsets
++            imm = set(range(d.address + d.imm_offset, d.address + d.imm_offset + d.imm_size)) if d and d.imm_size else set()
++            disp = set(range(d.address + d.disp_offset, d.address + d.disp_offset + d.disp_size)) if d and d.disp_size else set()
++            at = (d.address + (d.imm_offset if hit <= imm else d.disp_offset)) if d else 0
++            if imm and hit <= imm and d.imm_size == 4:
++                self._img_imm, IMAGE_SITES[insn.address] = f"MEM32(0x{at:08X}u)", ("imm32", insn.size)
++            elif imm and hit <= imm and d.imm_size == 1:
++                self._img_imm, IMAGE_SITES[insn.address] = _sext8(at), ("imm8", insn.size)
++            elif disp and hit <= disp and d.disp_size == 1:
++                self._img_disp, IMAGE_SITES[insn.address] = _sext8(at), ("disp8", insn.size)
++            else:
++                IMAGE_OTHER.add(insn.address)
++        try:
++            return lift_instruction(self, insn)
++        finally:
++            self._img_imm = self._img_disp = None
++    return wrapped
++
++
++def _with_image_imm(fmt_read):
++    def wrapped(self, op):
++        if getattr(self, "_img_imm", None) and op.type == 2:           # X86_OP_IMM
++            return self._img_imm
++        return fmt_read(self, op)
++    return wrapped
++
++
++def _with_image_disp(fmt_mem_addr):
++    def wrapped(self, mem, *a, **k):
++        if getattr(self, "_img_disp", None) and -128 <= mem.disp < 128:
++            keep, self._patched_disp = self._patched_disp, (mem.disp & 0xFFFFFFFF, self._img_disp)
++            try:
++                return fmt_mem_addr(self, mem, *a, **k)
++            finally:
++                self._patched_disp = keep
++        return fmt_mem_addr(self, mem, *a, **k)
++    return wrapped
++
++
++lift32.Lifter._lift_instruction = _with_image_constants(lift32.Lifter._lift_instruction)
++lift32.Lifter._fmt_read = _with_image_imm(lift32.Lifter._fmt_read)
++lift32.Lifter._fmt_mem_addr = _with_image_disp(lift32.Lifter._fmt_mem_addr)
++
++
+ def padding_as_nops(exe: str, starts, out: str) -> str:
+     """A copy of the exe for the lifter to decode, with UserPatch's padding as NOPs (aoe1-on-browser patches/aoe1/0001).
+ 
+@@ -607,6 +699,7 @@ def main():
+     catf.write_text(json.dumps(cat))
+     seeds = [] if (a.only or a.no_data_seeds) else data_pointer_seeds(a.exe, funcs)
+     REAL_RETURNS.update(userpatch_return_checks(a.exe))
++    IMAGE_BYTES.update(image_varying(a.exe))
+     PUSH_CALLS.update(push_jmp_calls(a.exe, {int(f["entry"], 16) for f in funcs}))
+     print(f"[*] push/jmp calls: {len(PUSH_CALLS)}", flush=True)
+     # where each comes back to is an entry too: often in another function's body (0x7C087E pushes 0x5223C2)
+@@ -624,6 +717,14 @@ def main():
+         print(f"[*] lift again: {len(more)} jump targets had no entry", flush=True)
+         seeds = sorted(set(seeds) | more)
+     stats["data_seeds"] = len(seeds)
++    if IMAGE_BYTES:
++        kinds = {k: sum(1 for v, _ in IMAGE_SITES.values() if v == k) for k in sorted({v for v, _ in IMAGE_SITES.values()})}
++        inside = {a + k for a, (_, n) in IMAGE_SITES.items() for k in range(1, n)}
++        IMAGE_OTHER.difference_update(inside)   # decodes from inside one handled: out of step, not the program's
++        print(f"[*] constants read from the image (.upvar): {len(IMAGE_SITES)} instructions {kinds}", flush=True)
++        if IMAGE_OTHER:   # UPatch's has one: its "up10.bin" string (0x53697C), data the lift also decoded as code
++            print("[!] .upvar bytes outside an immediate or 8-bit displacement (right only for this build, if code) at "
++                  + " ".join(f"0x{va:08X}" for va in sorted(IMAGE_OTHER)), flush=True)
+     # lift_image leaves the header and the dispatch table to the caller (one table may span
+     # several modules); with one module we write both here, in generate.py's format.
+     out = Path(a.out)
+diff --git a/web/page.js b/web/page.js
+index 585eb74..572d90b 100644
+--- a/web/page.js
++++ b/web/page.js
+@@ -193,6 +193,25 @@ async function copiedExe() {
+   return exe ? exe.getFile() : null;
+ }
+ 
++// The resolution asked for in the address (?res=1920x1080; aoe1-on-browser patches/aoe1/0012): with UPatch HD in, the
++// install has each of its sizes in upatch/<WxH>/, and the game runs the one AOE1_RES names (src/linux/upatch.c).
++// Without ?res= the server's default (setup's AOE1_RES). Returns [res or '', problem or null].
++const RES_PARAM = (new URLSearchParams(location.search).get('res') || '').trim().toLowerCase();
++const RES_KEEP = (sep) => (RES_PARAM ? `${sep}res=${encodeURIComponent(RES_PARAM)}` : '');   // across reloads
++async function resProblem() {
++  if (!RES_PARAM) return null;
++  const sizes = [];
++  try {
++    for await (const [n, f] of (await (await root()).getDirectoryHandle('upatch')).entries())
++      if (f.kind === 'directory' && /^\d+x\d+$/.test(n)) sizes.push(n);
++  } catch {}
++  if (!sizes.length) return `?res=${RES_PARAM}: this install has no UPatch HD, so it runs at 800x600 or 1024x768 ` +
++                            '(the game\'s Options). Leave ?res= out.';
++  if (sizes.includes(RES_PARAM)) return null;
++  sizes.sort((a, b) => parseInt(a) - parseInt(b) || parseInt(a.split('x')[1]) - parseInt(b.split('x')[1]));
++  return `?res=${RES_PARAM} is not one of UPatch HD's sizes. It has: ${sizes.join(', ')}.`;
++}
++
+ async function checkStorage(needed) {
+   if (!navigator.storage.estimate) return;
+   const { quota, usage } = await navigator.storage.estimate();
+@@ -1802,12 +1821,12 @@ async function play(launch) {
+     const u = new URL(location.href);
+     if (launch.lobby === 'host') {
+       u.search = `?host=1&room=${encodeURIComponent(launch.room || '')}`
+-        + (launch.restore ? `&restore=${encodeURIComponent(launch.restore)}` : '');
++        + (launch.restore ? `&restore=${encodeURIComponent(launch.restore)}` : '') + RES_KEEP('&');
+     } else if (launch.lobby.startsWith('join:')) {
+       u.search = `?join=${encodeURIComponent(launch.lobby.slice(5))}&room=${encodeURIComponent(launch.room || '')}`
+-        + (launch.restore ? `&restore=${encodeURIComponent(launch.restore)}` : '');
++        + (launch.restore ? `&restore=${encodeURIComponent(launch.restore)}` : '') + RES_KEEP('&');
+     } else {
+-      u.search = '';
++      u.search = RES_KEEP('?');
+     }
+     location.href = u.toString();
+     return;
+@@ -1831,6 +1850,8 @@ async function play(launch) {
+   const exe = await copiedExe().catch(() => null);
+   const problem = exe ? await exeProblem(exe) : 'The browser cache has no EMPIRESX.EXE.';
+   if (problem) { returnToLobby(problem); return; }
++  const badRes = await resProblem();
++  if (badRes) { returnToLobby(badRes); return; }
+   await videoStandIns(await root()).catch(() => {});
+   gameRunning = true;
+   stopRoomPolling();
+@@ -1932,6 +1953,7 @@ async function play(launch) {
+       activeModule = m;
+       m.ENV.AOE2_ACCEPT_EULA = '1';
+       m.ENV.AOE2_RESOLUTION = launchedRes;
++      if (RES_PARAM) m.ENV.AOE1_RES = RES_PARAM;   // UPatch HD's build (resProblem)
+       if (debugTrace) m.ENV.AOE2_TRACE_VIDEO = '1', m.ENV.AOE2_TRACE_DPLAY = '1', m.ENV.AOE2_TRACE_CDAUDIO = '1', m.ENV.HLE_FILETRACE = '1';
+       if (launch && launch.lobby) {
+         m.ENV.AOE2_ARGS = 'LOBBY';
+@@ -2075,7 +2097,7 @@ async function init() {
+   let launch;
+   let openLobbyOnBoot = false;
+   if (joinId) {
+-    history.replaceState(null, '', location.pathname);
++    history.replaceState(null, '', location.pathname + RES_KEEP('?'));
+     let target = null;
+     let roomsKnown = false;
+     try {
+@@ -2113,7 +2135,7 @@ async function init() {
+       }
+     }
+   } else if (hostParam) {
+-    history.replaceState(null, '', location.pathname);
++    history.replaceState(null, '', location.pathname + RES_KEEP('?'));
+     const room = (roomParam || `${playerName()}'s game`).slice(0, 30);
+     launch = { lobby: 'host', room, password: pendingPass, restore: saveName(params.get('restore')) };
+     hostedRoom = room;

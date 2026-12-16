@@ -1,0 +1,86 @@
+aoe1: a cached install follows the server's. upstream's page caches the install in OPFS once and, with its
+.complete mark there, never asks again, so files added on the server later (the music, cdaudio/, patch 0008) never
+reached a browser that had played before. The bundle's tag (install/bundle.json) is now kept beside the files
+(.install-tag); when the server's differs, the manifest's files that are missing, or of another size, are fetched
+(the game's own writes: saves, players, learning campaign, registry, scenarios, only when missing).
+
+diff --git a/web/page.js b/web/page.js
+index 509a625..5ada369 100644
+--- a/web/page.js
++++ b/web/page.js
+@@ -90,6 +90,65 @@ async function finish(base) {
+   await base.getDirectoryHandle('cdrom', { create: true });
+   await writeFile(base, 'cdrom.label', new Blob([DISC_LABEL + '\n']));
+   await writeFile(base, MARK, new Blob([new Date().toISOString()]));
++  const tag = await serverTag();
++  if (tag) await writeFile(base, TAG_FILE, new Blob([tag]));
++}
++
++// The server's install changes now and then (aoe1-on-browser: the music, cdaudio/, came after the first players had
++// cached the rest). The bundle's tag (install/bundle.json) is kept beside the files; when the server's differs, the
++// files it lists that are missing here, or of another size, are fetched. What the game writes itself (saves,
++// players, learning campaign, registry, scenarios) is fetched only when missing, never replaced.
++const TAG_FILE = '.install-tag';
++const USER_DATA = /^(savegame|learn|scenario)\/|\.(nfo|nfp|ini)$/i;
++
++async function serverTag() {
++  try {
++    const r = await fetch('install/bundle.json', { cache: 'no-store' });
++    if (r.ok) return (await r.json()).tag || null;
++  } catch { /* offline, or no bundle on this server */ }
++  return null;
++}
++
++async function cachedTag(base) {
++  try { return await (await (await base.getFileHandle(TAG_FILE)).getFile()).text(); } catch { return null; }
++}
++
++async function sizeOf(base, path) {
++  try {
++    const [d, name] = await dirOf(base, path, false);
++    return (await (await d.getFileHandle(name)).getFile()).size;
++  } catch { return null; }
++}
++
++async function updateInstall() {
++  const base = await root();
++  const tag = await serverTag();
++  if (!tag || tag === (await cachedTag(base))) return;
++  const list = await (await fetchRetry('install/manifest.json', { cache: 'no-store' })).json();
++  const stale = [];
++  for (const [p, n] of list.files) {
++    if (skip(p)) continue;
++    const have = await sizeOf(base, p);
++    if (have === null || (have !== n && !USER_DATA.test(p))) stale.push([p, n]);
++  }
++  if (stale.length) {
++    const total = stale.reduce((t, [, n]) => t + n, 0);
++    await checkStorage(total);
++    setLoadPhase('Step 1/2 · Game Assets');
++    $('load-text').textContent = `Updating game files (${stale.length} new or changed)…`;
++    const bar = $('load-bar'); bar.hidden = false; bar.value = 0;
++    let done = 0;
++    for (const [p, n] of stale) {
++      const r = await fetchRetry('install/' + p.split('/').map(encodeURIComponent).join('/'), { cache: 'no-store' });
++      await writeFile(base, p, r.body);
++      done += n;
++      bar.value = total ? done / total : 1;
++      $('load-sub').textContent = `${(done / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`;
++    }
++    await videoStandIns(base);
++    log(`Updated ${stale.length} game files (${(total / 1e6).toFixed(0)} MB) from the server.`);
++  }
++  await writeFile(base, TAG_FILE, new Blob([tag]));
+ }
+ 
+ async function isComplete() {
+@@ -2045,6 +2104,9 @@ async function init() {
+ 
+   const exe = await copiedExe().catch(() => null);
+   const complete = (await isComplete()) && Boolean(exe) && !(await exeProblem(exe));
++  if (complete && serverConfig.install !== false) {
++    try { await updateInstall(); } catch (e) { log('Could not update the game files: ' + (e.message || e)); }
++  }
+ 
+   if (!complete) {
+     if (serverConfig.install === false) {

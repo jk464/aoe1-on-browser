@@ -1,0 +1,233 @@
+aoe1: the host boots EMPIRESX.EXE (The Rise of Rome, Gold Edition) instead of age2_x1.exe: the Gold Edition
+installer's registry values, the exe at the install root, the disc's fonts registered from windows/fonts, the inflate
+override at its address in this exe (0x527E2B: the same hand-written resumable inflate as age2_x1's 0x6074CB, found by
+its prologue and dispatch), and no TMousePointer global yet (the host arrow is drawn when the game draws no cursor;
+in game and in menus the game draws its own).
+
+diff --git a/src/linux/aoc_inflate.c b/src/linux/aoc_inflate.c
+index 70faa44..3a5fe7c 100644
+--- a/src/linux/aoc_inflate.c
++++ b/src/linux/aoc_inflate.c
+@@ -1,5 +1,6 @@
+ /*
+- * aoc_inflate.c - host replacement (HLE) for age2_x1's inflate step, 0x006074CB.
++ * aoc_inflate.c - host replacement (HLE) for the Genie engine's inflate step: 0x00527E2B in AoE1's
++ * EMPIRESX.EXE (aoe1-on-browser patches/aoe1; the same hand-written code as age2_x1's 0x006074CB).
+  *
+  * The original is hand-written assembly (0x606C70..0x607590): a resumable raw-deflate
+  * decoder that, when its output window is full, copies the guest stack between itself
+@@ -47,7 +48,7 @@ static int stream_for(uint32_t state) {
+     return -1;
+ }
+ 
+-void sub_006074CB(void) {
++void sub_00527E2B(void) {
+     uint32_t sp = g_esp;                                      /* [ret][in][in_off][&in_len][out][out_off][&out_len][state][flag] */
+     uint32_t in = MEM32(sp + 4), in_off = MEM32(sp + 8), p_in = MEM32(sp + 12);
+     uint32_t out = MEM32(sp + 16), out_off = MEM32(sp + 20), p_out = MEM32(sp + 24);
+diff --git a/src/linux/edit_overlay.c b/src/linux/edit_overlay.c
+index 69d88df..454e681 100644
+--- a/src/linux/edit_overlay.c
++++ b/src/linux/edit_overlay.c
+@@ -24,7 +24,9 @@ extern int (*hle_screen_rgb_hook)(uint32_t *px, int w, int h);
+ 
+ #define ES_PASSWORD 0x0020u
+ #define FONT_PATH "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+-#define GUEST_MOUSE_POINTER_GLOBAL 0x68CA24u
++/* AoC 1.0's TMousePointer instance (0x68CA24); AoE1's is not known yet: 0 = draw the host arrow
++ * when the game draws none (aoe1-on-browser patches/aoe1). */
++#define GUEST_MOUSE_POINTER_GLOBAL 0u
+ 
+ static void (*g_next)(void);
+ static int (*g_next_rgb)(uint32_t *px, int w, int h);
+@@ -132,7 +134,7 @@ static void draw_arrow_fallback(uint32_t *px, int w, int h, int mx, int my) {
+ static void draw_cursor_rgb(uint32_t *px, int w, int h) {
+     int mx = 0, my = 0;
+     hle_input_position(&mx, &my);
+-    uint32_t mp = MEM32(GUEST_MOUSE_POINTER_GLOBAL);
++    uint32_t mp = GUEST_MOUSE_POINTER_GLOBAL ? MEM32(GUEST_MOUSE_POINTER_GLOBAL) : 0;
+     if (mp && MEM32(mp + 0x140) == 1) {
+         int in_game = MEM32(mp + 0x144) != 0 && MEM32(mp + 0x148) != 0;
+         uint32_t facet = in_game ? MEM32(mp + 0x98) : MEM32(mp + 0x94);
+@@ -176,7 +178,7 @@ static void draw_cursor_rgb(uint32_t *px, int w, int h) {
+ 
+ static int rgb_hook(uint32_t *px, int w, int h) {
+     if (g_next_rgb && g_next_rgb(px, w, h)) return 1;
+-    uint32_t mp = MEM32(GUEST_MOUSE_POINTER_GLOBAL);
++    uint32_t mp = GUEST_MOUSE_POINTER_GLOBAL ? MEM32(GUEST_MOUSE_POINTER_GLOBAL) : 0;
+     int mp_drew = mp && MEM32(mp) != 0 && MEM32(mp + 0x134) != 0 && MEM32(mp + 0x138) != 0;
+     if (mp_drew || !hle_cursor_shown()) return 0;
+     if (!px) return 1;
+diff --git a/src/linux/main.c b/src/linux/main.c
+index e8436d9..2decbf5 100644
+--- a/src/linux/main.c
++++ b/src/linux/main.c
+@@ -1,17 +1,20 @@
+ /*
+- * aoe2-recomp native host (Phase 1): boots the lifted age2_x1.exe on pcrecomp's
+- * win32hle (libc + SDL2, no Wine).
++ * aoe1-recomp native host: boots the lifted EMPIRESX.EXE (Age of Empires: The Rise of
++ * Rome, from the Gold Edition disc) on pcrecomp's win32hle (libc + SDL2, no Wine).
++ * aoe1-on-browser's port of aoe2-on-browser's host (patches/aoe1).
+  *
+  *   aoe2 <install-root>
+  *
+- * <install-root> holds the game as the installer lays it out
+- * (age2_x1/age2_x1.exe, data/, sound/, ...). It is mapped as drive C: and the
+- * game runs from C:\age2_x1\, as it would from its install folder.
++ * <install-root> holds the game as the Gold Edition installer lays it out (EMPIRESX.EXE,
++ * languagex.dll, data/, data2/, sound/, campaign/, ...). It is mapped as drive C: and the
++ * game runs from C:\, as it would from its install folder.
+  */
++#include <dirent.h>
+ #include <limits.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <strings.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
+@@ -32,25 +35,43 @@ int  widescreen_base_width(void);
+ 
+ #define HKCU 0x80000001u
+ #define HKLM 0x80000002u
+-#define AOC_KEY "Software\\Microsoft\\Microsoft Games\\Age of Empires II: The Conquerors Expansion\\1.0"
+-#define AOK_KEY "Software\\Microsoft\\Microsoft Games\\Age of Empires\\2.0"
++/* The keys the Gold Edition installer writes (its values as Setup leaves them, under Wine) */
++#define AOE_KEY "Software\\Microsoft\\Games\\Age of Empires\\1.00"
++#define ROR_KEY "Software\\Microsoft\\Microsoft Games\\Age of Empires Expansion\\1.0"
++#define GOLD_KEY "Software\\Microsoft\\Microsoft Games\\Age of Empires Gold\\1.0"
+ 
+ static void seed_registry(int disc, int first_reg) {
+-    /* What the installer writes and the game reads at start. Values are added here
+-     * as the boot log shows the game asking for them (see docs/phase1-bringup.md). */
+-    hle_reg_set_string(HKLM, AOC_KEY, "EXE Path", "C:\\age2_x1");
+-    hle_reg_set_string(HKLM, AOC_KEY, "CDPath", disc ? "D:\\" : "C:\\");
+-    hle_reg_set_string(HKLM, AOK_KEY, "EXE Path", "C:\\");
+-    hle_reg_set_string(HKLM, AOK_KEY, "CDPath", "C:\\");
++    /* What the installer writes and the game reads at start. */
++    (void)first_reg;
++    hle_reg_set_string(HKLM, AOE_KEY, "CDPath", disc ? "D:\\" : "C:\\");
++    hle_reg_set_string(HKLM, AOE_KEY, "InstallationDirectory", "C:\\");
++    hle_reg_set_string(HKLM, AOE_KEY, "InstallType", "3");
++    hle_reg_set_string(HKLM, AOE_KEY, "Launched", "1");
++    hle_reg_set_string(HKLM, AOE_KEY, "Version", "1.0b");
++    hle_reg_set_string(HKLM, ROR_KEY, "EXE Path", "C:\\");
++    hle_reg_set_string(HKLM, ROR_KEY, "InstallType", "3");
++    hle_reg_set_string(HKLM, ROR_KEY, "Launched", "1");
++    hle_reg_set_string(HKLM, ROR_KEY, "Version", "1.0");
++    hle_reg_set_string(HKLM, GOLD_KEY, "EXE Path", "C:\\");
++    hle_reg_set_string(HKLM, GOLD_KEY, "Launched", "1");
++    hle_reg_set_dword(HKLM, GOLD_KEY, "LangID", 9u);
++}
+ 
+-    int base = widescreen_base_width();
+-    const char *res_env = getenv("AOE2_RESOLUTION");
+-    int res = base > 0 ? base : (res_env ? atoi(res_env) : 0);
+-    if (res == 800 || res == 1024 || res == 1280) {
+-        hle_reg_set_dword(HKCU, AOC_KEY, "Screen Size", (uint32_t)res);
+-    } else if (first_reg) {
+-        hle_reg_set_dword(HKCU, AOC_KEY, "Screen Size", 1024u);
++/* The fonts Setup installs from the disc (SYSTEM\FONTS: Copperplate Gothic, Arial, Comic Sans) into the
++ * Windows fonts folder, laid out as <install-root>/windows/fonts/ (aoe1-on-browser's prep_aoe1): the game asks
++ * for them by face name, as on a PC where Setup put them, and gets Liberation Sans for any it does not find. */
++static void install_fonts(const char *root) {
++    char dir[PATH_MAX + 32], path[PATH_MAX + 300];
++    snprintf(dir, sizeof dir, "%s/windows/fonts", root);
++    DIR *d = opendir(dir);
++    if (!d) return;
++    for (struct dirent *e; (e = readdir(d));) {
++        size_t n = strlen(e->d_name);
++        if (n < 5 || strcasecmp(e->d_name + n - 4, ".ttf")) continue;
++        snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
++        hle_font_add(path);
+     }
++    closedir(d);
+ }
+ 
+ #ifdef __EMSCRIPTEN__
+@@ -69,14 +90,13 @@ int main(int argc, char **argv) {
+     }
+     char root[PATH_MAX], exe[PATH_MAX + 32];
+     if (!realpath(where, root)) { perror(where); return 66; }
+-    snprintf(exe, sizeof exe, "%s/age2_x1/age2_x1.exe", root);
++    snprintf(exe, sizeof exe, "%s/EMPIRESX.EXE", root);
+     if (access(exe, R_OK) != 0) { perror(exe); return 66; }
+ 
+     win32hle_trace = getenv("AOE2_TRACE_IMPORTS") != NULL;   /* every import call, by name */
+     hle_set_drive('C', root);
+-    /* The AoC shortcut starts age2_x1\age2_x1.exe with the install root as the
+-     * working directory: language_x1.dll and data\ are found relative to it.
+-     * win32hle's current directory is the host's. */
++    /* The Rise of Rome shortcut starts EMPIRESX.EXE in the install folder: languagex.dll,
++     * data\ and data2\ are found relative to it. win32hle's current directory is the host's. */
+     if (chdir(root) != 0) { perror(root); return 66; }
+     /* win32hle's GetTempPathA is C:\WINDOWS\TEMP\. The game extracts DRS bitmaps
+      * (the minimap's mask, map800.bmp) to temp files there and OpenFile()s them, so
+@@ -86,7 +106,7 @@ int main(int argc, char **argv) {
+     mciwnd_register();              /* before win32_gaps' MCIWndCreateA */
+     dplay_stub_register();
+     ddraw_debug_register();
+-    /* The Conquerors disc image's contents, mounted as D: (cdrom.c) */
++    /* The Gold Edition disc image's contents, mounted as D: (cdrom.c) */
+     char disc[PATH_MAX + 16], labelf[PATH_MAX + 16], label[64] = "";
+     snprintf(disc, sizeof disc, "%s/cdrom", root);
+     snprintf(labelf, sizeof labelf, "%s/cdrom.label", root);
+@@ -97,6 +117,7 @@ int main(int argc, char **argv) {
+     if (have_disc) cdrom_mount('D', disc, label);
+     else fprintf(stderr, "[aoe2] no disc image at %s: single player will ask for the CD\n", disc);
+     recomp_host_init();
++    install_fonts(root);
+     dplay_stub_register_com();
+     win32_gaps_register();          /* last: fills only what win32hle does not answer */
+     static char reg_path[PATH_MAX + 32];
+@@ -107,31 +128,18 @@ int main(int argc, char **argv) {
+     seed_registry(have_disc, first_reg);
+     /* The SDL window DirectDraw presents into (pcrecomp screen.c). AOE2_HEADLESS=1: none. */
+     const char *hl = getenv("AOE2_HEADLESS");
+-    if (hle_screen_open("Age of Empires II: The Conquerors", 0, hl && !strcmp(hl, "1")) != 0)
++    if (hle_screen_open("Age of Empires: The Rise of Rome", 0, hl && !strcmp(hl, "1")) != 0)
+         fprintf(stderr, "[aoe2] no window; continuing headless\n");
+     edit_overlay_install();         /* EDIT controls over the picture (chains screen.c's hook) */
+     dplay_net_install();            /* DirectPlay's messages, taken at each pump (chains the poll hook) */
+ #ifdef __EMSCRIPTEN__
+     web_input_install();            /* Pointer Lock relative mouse bridge on the game thread */
+ #endif
+-    /* The game's own command-line switches (NOSTARTUP, DONTIGNORESYNC, ...): AOE2_ARGS.
+-     * GetCommandLineA answers the exe's Windows path with them, as the shortcut would.
+-     * Pass AOE2_RESOLUTION (800/1024/1280) on the command line as well so AoE2's
+-     * profile loader (0x0046A990) does not overwrite the requested resolution with a
+-     * previously saved 800x600 player.nfz value. */
++    /* The game's own command-line switches (NOSTARTUP, NOMUSIC, 640/800/1024, ...): AOE2_ARGS.
++     * GetCommandLineA answers the exe's Windows path with them, as the shortcut would. */
+     static char cmdline[1024];
+     const char *args = getenv("AOE2_ARGS");
+-    int base_w = widescreen_base_width();
+-    const char *res_env = getenv("AOE2_RESOLUTION");
+-    int res = base_w > 0 ? base_w : (res_env ? atoi(res_env) : 0);
+-    const char *res_arg = "";
+-    if ((res == 800 || res == 1024 || res == 1280) &&
+-        (!args || (!strstr(args, "800") && !strstr(args, "1024") && !strstr(args, "1280")))) {
+-        res_arg = (res == 1280) ? "1280" : (res == 1024) ? "1024" : "800";
+-    }
+-    snprintf(cmdline, sizeof cmdline, "\"C:\\age2_x1\\age2_x1.exe\"%s%s%s%s",
+-             (args && *args) ? " " : "", args ? args : "",
+-             *res_arg ? " " : "", res_arg);
++    snprintf(cmdline, sizeof cmdline, "\"C:\\EMPIRESX.EXE\"%s%s", (args && *args) ? " " : "", args ? args : "");
+     hle_set_command_line(cmdline);
+     if (recomp_host_boot_permissive(exe) != 0) {
+         fprintf(stderr, "boot failed: %s\n", exe);
+diff --git a/tools/lift/overrides.txt b/tools/lift/overrides.txt
+index 9018f9c..bed309d 100644
+--- a/tools/lift/overrides.txt
++++ b/tools/lift/overrides.txt
+@@ -3,6 +3,7 @@
+ # of the original name takes every direct call and the dispatch table entry.
+ #
+ # VA          implemented in            why
+-0x006074CB    src/linux/aoc_inflate.c   hand-written resumable inflate whose coroutine copies
++0x00527E2B    src/linux/aoc_inflate.c   hand-written resumable inflate whose coroutine copies
+                                         the guest stack (return addresses included) out and back
+                                         in (0x606E0D/0x606E5D): not expressible as lifted C calls
++#             (AoE1 EMPIRESX.EXE: the same code at 0x527E2B; aoe1-on-browser patches/aoe1)

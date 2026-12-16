@@ -1,0 +1,41 @@
+# The toolchain the build runs in, and the image that serves the game. Holds tools only: no game files and nothing made
+# from them. Modelled on aoe2-on-browser's own docker/builder/Dockerfile (same pins): Ghidra (headless, JDK 25), the
+# pcrecomp lifter's Python deps, Emscripten 7.0.0 (SDL2, SDL2_ttf, zlib ports), ffmpeg for the cinematics and music.
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates curl git unzip patch pkg-config xz-utils bzip2 file socat \
+      python3 python3-venv openjdk-25-jdk-headless mingw-w64 \
+      p7zip-full cabextract ffmpeg fonts-liberation \
+      libsdl2-dev libsdl2-ttf-dev zlib1g-dev \
+ && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+ && apt-get install -y --no-install-recommends nodejs \
+ && rm -rf /var/lib/apt/lists/*
+
+# the port's Makefile and tools/ghidra/run.sh look for the venv and Ghidra here ($TOOLS_HOME, $AOE2R_TOOLS).
+# websockets: its multiplayer relay (tools/net/relay.py), run from the same venv.
+ENV TOOLS_HOME=/opt/aoe2-recomp AOE2R_TOOLS=/opt/aoe2-recomp
+RUN python3 -m venv "$TOOLS_HOME/venv" \
+ && "$TOOLS_HOME/venv/bin/pip" install --no-cache-dir -q --upgrade pip \
+ && "$TOOLS_HOME/venv/bin/pip" install --no-cache-dir -q 'pefile>=2024.8.26' 'lief>=0.15' 'unicorn>=2.1' 'capstone>=5.0' \
+      'pytest>=8' 'pytest-xdist>=3' 'websockets>=12.0,<16.0'
+
+ARG GHIDRA_URL=https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip
+RUN curl -fsSL --retry 3 -o /tmp/ghidra.zip "$GHIDRA_URL" \
+ && unzip -q /tmp/ghidra.zip -d "$TOOLS_HOME" && rm /tmp/ghidra.zip && rm -rf "$TOOLS_HOME"/ghidra_*_PUBLIC/docs
+
+# Emscripten, pinned; the ports and system libraries the port links are built once here, not in every game build
+ARG EMSDK_VERSION=7.0.0
+ENV EMSDK=/opt/emsdk
+RUN git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$EMSDK" \
+ && cd "$EMSDK" && ./emsdk install "$EMSDK_VERSION" && ./emsdk activate "$EMSDK_VERSION" \
+ && rm -rf "$EMSDK/downloads" "$EMSDK/.git" \
+ && . "$EMSDK/emsdk_env.sh" >/dev/null 2>&1 \
+ && cd /tmp && printf 'int main(void){return 0;}\n' > warm.c \
+ && emcc warm.c -o warm.js -O2 -mtail-call -pthread -sPROXY_TO_PTHREAD -sWASMFS \
+      -sUSE_SDL=2 -sUSE_SDL_TTF=2 -sUSE_ZLIB=1 -sMODULARIZE -sENVIRONMENT=web,worker \
+ && rm -f warm.* && chmod -R a+rwX "$EMSDK/upstream/emscripten/cache"
+RUN git config --system --add safe.directory '*'
+
+# innoextract: unpacks a player's own UPatch HD installer (Inno Setup), setup.sh upatch_aoe1
+RUN apt-get update && apt-get install -y --no-install-recommends innoextract && rm -rf /var/lib/apt/lists/*

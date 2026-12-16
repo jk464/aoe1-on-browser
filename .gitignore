@@ -1,0 +1,4 @@
+# Local only: your game files, the cloned port, build logs
+/iso/
+/src/
+/logs/

@@ -1,0 +1,170 @@
+aoe1: the page boots EMPIRESX.EXE (the exe it pins, its name in OPFS and its messages), the disc label AOE, the
+titles; hides the resolution choice (aoe2's widescreen, inert here) and puts I on the shield.
+
+diff --git a/web/icon.svg b/web/icon.svg
+index abbf8d7..cd6cb42 100644
+--- a/web/icon.svg
++++ b/web/icon.svg
+@@ -6,5 +6,5 @@
+     </linearGradient>
+   </defs>
+   <path d="M256 32 L80 120 L80 280 Q80 400 256 480 Q432 400 432 280 L432 120 Z" fill="url(#g)" stroke="#6b5518" stroke-width="8"/>
+-  <text x="256" y="300" text-anchor="middle" font-family="serif" font-weight="bold" font-size="200" fill="#2a1f00">II</text>
++  <text x="256" y="300" text-anchor="middle" font-family="serif" font-weight="bold" font-size="240" fill="#2a1f00">I</text>
+ </svg>
+diff --git a/web/index.html b/web/index.html
+index 7be1bf5..2857127 100644
+--- a/web/index.html
++++ b/web/index.html
+@@ -3,17 +3,17 @@
+ <head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+-<meta name="description" content="Age of Empires II: The Conquerors, recompiled to run directly in the browser.">
++<meta name="description" content="Age of Empires: The Rise of Rome, recompiled to run directly in the browser.">
+ <meta name="theme-color" content="#c9a24a">
+-<meta property="og:title" content="Age of Empires II: The Conquerors — Browser Edition">
+-<meta property="og:description" content="Age of Empires II: The Conquerors 1.0, statically recompiled to WebAssembly. Instant play & online multiplayer in your browser.">
++<meta property="og:title" content="Age of Empires: The Rise of Rome — Browser Edition">
++<meta property="og:description" content="Age of Empires: The Rise of Rome (Gold Edition), statically recompiled to WebAssembly.">
+ <meta property="og:type" content="website">
+ <meta property="og:image" content="icon-512.png">
+ <link rel="icon" href="icon.svg" type="image/svg+xml">
+ <link rel="icon" href="favicon.ico" sizes="any">
+ <link rel="apple-touch-icon" href="icon-192.png">
+ <link rel="manifest" href="manifest.json">
+-<title>Age of Empires II: The Conquerors</title>
++<title>Age of Empires: The Rise of Rome</title>
+ <style>
+   :root {
+     color-scheme: dark;
+@@ -716,9 +716,9 @@
+   <div id="setup-panel">
+     <div class="panel-header">
+       <div class="panel-brand">
+-        <img src="icon.svg" alt="AoE2">
++        <img src="icon.svg" alt="AoE">
+         <div>
+-          <h1>Age of Empires II: The Conquerors</h1>
++          <h1>Age of Empires: The Rise of Rome</h1>
+           <p class="panel-sub">WebAssembly Edition · DirectPlay Online Lobby</p>
+         </div>
+       </div>
+@@ -746,7 +746,9 @@
+       </div>
+ 
+       <div class="display-bar">
+-        <div class="field-group">
++        <!-- Age of Empires runs at the resolution its own options choose (800x600, 1024x768, 1280x1024); the widescreen
++             hooks this chose for aoe2 are inert here (aoe1-on-browser patches/aoe1). -->
++        <div class="field-group" style="display:none">
+           <label class="field-label" for="res-select">In-Game Resolution</label>
+           <select id="res-select">
+             <option id="res-auto-opt" value="auto">Auto — match screen (Recommended)</option>
+@@ -781,7 +783,7 @@
+         </div>
+         <div class="field-group">
+           <label class="field-label" for="roomname">Room Name</label>
+-          <input id="roomname" maxlength="30" placeholder="My Conquerors Game" autocomplete="off">
++          <input id="roomname" maxlength="30" placeholder="My Rise of Rome Game" autocomplete="off">
+         </div>
+         <div class="field-group">
+           <label class="field-label" for="roompass">Password</label>
+@@ -824,8 +826,8 @@
+ <div id="loading">
+   <div class="load-card">
+     <div class="brand-header">
+-      <img class="brand-icon" src="icon.svg" alt="Age of Empires II">
+-      <h2 class="brand-title">Age of Empires II: The Conquerors</h2>
++      <img class="brand-icon" src="icon.svg" alt="Age of Empires">
++      <h2 class="brand-title">Age of Empires: The Rise of Rome</h2>
+       <p class="brand-sub">Browser WebAssembly Edition</p>
+     </div>
+     <noscript><p style="color:var(--err)">This page needs JavaScript to run the game.</p></noscript>
+@@ -843,7 +845,7 @@
+ 
+ <div id="game-ui" hidden>
+   <div class="hud-group">
+-    <span class="hud-brand">AoE2</span>
++    <span class="hud-brand">AoE</span>
+     <span id="res-badge" class="hud-pill" title="Current display mode"></span>
+     <span id="game-timer" class="hud-metric"></span>
+     <span id="fps" class="hud-metric"></span>
+@@ -878,7 +880,7 @@
+       <dt>H / .</dt><dd>Select Town Center / cycle Idle Villager (in-game)</dd>
+       <dt>Enter</dt><dd>In-game multiplayer chat</dd>
+     </dl>
+-    <p style="margin:14px 0 0;font-size:12px;color:var(--dim)">All standard Age of Empires II: The Conquerors hotkeys and control groups (Ctrl+1–9) work in-game. Drag &amp; drop saves, replays, or scenarios onto the lobby panel to import them.</p>
++    <p style="margin:14px 0 0;font-size:12px;color:var(--dim)">All standard Age of Empires hotkeys and control groups (Ctrl+1–9) work in-game. Drag &amp; drop saves, replays, or scenarios onto the lobby panel to import them.</p>
+     <button id="help-close" class="primary" style="margin-top:14px;width:100%">Close</button>
+   </div>
+ </div>
+diff --git a/web/page.js b/web/page.js
+index 6ac03fd..c995718 100644
+--- a/web/page.js
++++ b/web/page.js
+@@ -16,7 +16,7 @@ const setLoadPhase = (text) => {
+   const el = $('load-phase');
+   if (el) el.textContent = text;
+ };
+-const DISC_LABEL = 'AGE2_X1';
++const DISC_LABEL = 'AOE';   // the Gold Edition disc (aoe1-on-browser patches/aoe1)
+ const MARK = '.complete';
+ 
+ window.onerror = (msg) => { log('Error: ' + msg); };
+@@ -105,14 +105,13 @@ async function exeProblem(file) {
+       .map((b) => b.toString(16).padStart(2, '0')).join('');
+     if (got === want.sha256) return null;
+   }
+-  return `Your age2_x1.exe (${file.size} bytes) is not the one this build runs: it needs The Conquerors 1.0 as ` +
+-         `installed from the disc, without patches (${want.size} bytes, SHA-256 ${want.sha256.slice(0, 12)}…).`;
++  return `Your EMPIRESX.EXE (${file.size} bytes) is not the one this build runs: it needs The Rise of Rome as the ` +
++         `Gold Edition disc installs it (${want.size} bytes, SHA-256 ${want.sha256.slice(0, 12)}…).`;
+ }
+ 
+-async function copiedExe() {
+-  for await (const [n, d] of (await root()).entries())
+-    if (d.kind === 'directory' && n.toLowerCase() === 'age2_x1')
+-      for await (const [m, f] of d.entries()) if (f.kind === 'file' && m.toLowerCase() === 'age2_x1.exe') return f.getFile();
++async function copiedExe() {   // Rise of Rome's EMPIRESX.EXE, at the install's root (aoe1-on-browser patches/aoe1)
++  for await (const [n, f] of (await root()).entries())
++    if (f.kind === 'file' && n.toLowerCase() === 'empiresx.exe') return f.getFile();
+   return null;
+ }
+ 
+@@ -1752,7 +1751,7 @@ async function play(launch) {
+   updateHudRoomPill([]);
+   if (!crossOriginIsolated) { returnToLobby('This page must be served cross-origin isolated (tools/web/serve.py does).'); return; }
+   const exe = await copiedExe().catch(() => null);
+-  const problem = exe ? await exeProblem(exe) : 'The browser cache has no age2_x1\\age2_x1.exe.';
++  const problem = exe ? await exeProblem(exe) : 'The browser cache has no EMPIRESX.EXE.';
+   if (problem) { returnToLobby(problem); return; }
+   await videoStandIns(await root()).catch(() => {});
+   gameRunning = true;
+@@ -1844,7 +1843,7 @@ async function play(launch) {
+         })
+         .then((result) => {
+           loadBar.removeAttribute('value');
+-          loadText.textContent = 'Launching Age of Empires II…';
++          loadText.textContent = 'Launching Age of Empires…';
+           loadSub.textContent = 'Mounting game files & starting engine…';
+           callback(result.instance, result.module);
+         })
+@@ -1879,7 +1878,7 @@ async function play(launch) {
+     monitorRunDependencies(left) {
+       if (left === 0) {
+         loadBar.removeAttribute('value');
+-        loadText.textContent = 'Launching Age of Empires II…';
++        loadText.textContent = 'Launching Age of Empires…';
+         loadSub.textContent = 'Initializing DirectDraw & audio…';
+       }
+     },
+@@ -2051,7 +2050,7 @@ async function init() {
+     if (serverConfig.install === false) {
+       setLoadPhase('Setup Required');
+       $('load-text').textContent = 'Server has no preloaded game files configured';
+-      $('load-sub').textContent = 'Configure AOE2_INSTALL_DIR to serve the Age of Empires II install files.';
++      $('load-sub').textContent = 'Configure AOE2_INSTALL_DIR to serve the Age of Empires install files.';
+       $('load-bar').hidden = true;
+       $('retry-btn').hidden = false;
+       log('Server install disabled and no cached files in OPFS.');

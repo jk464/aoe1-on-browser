@@ -1,0 +1,50 @@
+aoe1: a long game no longer runs out of memory (aoe1-on-browser, 2026-12-15).
+win32hle gives each guest thread a 4 MB stack and never took it back. Each multimedia timer is a thread, and the game
+sets one (0x43ADD3) for every sound it streams: 42 stacks in 17 minutes in the browser, whose memory ends at 2 GB, and
+"FATAL: no guest memory for a thread's stack" in a long native game. Now a thread's stack and thread block go when it ends.
+pcrecomp 0017, for upstream, applied to win32hle's copy by native.mk and web.mk.
+
+diff --git a/patches/pcrecomp/0017-win32hle-thread-stack-freed-at-exit.patch b/patches/pcrecomp/0017-win32hle-thread-stack-freed-at-exit.patch
+new file mode 100644
+index 0000000..26b5620
+--- /dev/null
++++ b/patches/pcrecomp/0017-win32hle-thread-stack-freed-at-exit.patch
+@@ -0,0 +1,38 @@
++--- a/runtime/win32hle/host_lite.c
+++++ b/runtime/win32hle/host_lite.c
++@@ -182,8 +182,23 @@
++     return hle_va(t);
++ }
++ 
++-typedef struct { regs_t r; int depth, inited; } mstate;
+++typedef struct { regs_t r; int depth, inited; uint32_t stack_lo; } mstate;
++ static __thread mstate g_ms;
+++
+++/* A thread that ends gives its stack and thread block back. Each multimedia
+++ * timer is a thread, and Age of Empires starts one for every sound it streams,
+++ * some four a minute: at 4 MB each a game of an hour or two ran out of guest
+++ * memory ("no guest memory for a thread's stack"). */
+++static pthread_key_t  g_ms_key;
+++static pthread_once_t g_ms_once = PTHREAD_ONCE_INIT;
+++static void ms_free(void *tib) {
+++    uint32_t *t = (uint32_t *)tib;
+++    hle_vm_release(g_ms.stack_lo, GUEST_STACK);
+++    memset(t, 0, 0x1C);
+++    hle_free(t);
+++    g_ms.inited = 0;
+++}
+++static void ms_key(void) { pthread_key_create(&g_ms_key, ms_free); }
++ 
++ void mach_enter(void) {
++     if (g_ms.depth++ == 0) {
++@@ -193,7 +208,10 @@
++             g_ms.r.esp    = lo + GUEST_STACK - 64;
++             g_ms.r.fs     = make_tib(lo, lo + GUEST_STACK);
++             g_ms.r.fpu_cw = 0x027F;
+++            g_ms.stack_lo = lo;
++             g_ms.inited   = 1;
+++            pthread_once(&g_ms_once, ms_key);
+++            pthread_setspecific(g_ms_key, hle_ptr(g_ms.r.fs));
++         }
++         mach_take();
++         regs_load(&g_ms.r);
