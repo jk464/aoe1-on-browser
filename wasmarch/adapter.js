@@ -8,6 +8,7 @@ const DIR = 'aoe1';
 // ] does what F3 (pause) does: the key is handed on as F3, before the port and SDL hear it. F3 itself is untouched.
 function bracketIsF3(e) {
   if (e.code !== 'BracketRight' || e.ctrlKey || e.altKey || e.metaKey) return;
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target?.tagName)) return; // typed as text there
   e.preventDefault();
   e.stopImmediatePropagation();
   e.target.dispatchEvent(new KeyboardEvent(e.type, { key: 'F3', code: 'F3', keyCode: 114, which: 114,
