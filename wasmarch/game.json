@@ -8,6 +8,7 @@
  "controllerNote": "No controller support: this game is played with a mouse and keyboard.",
  "keys": [["Click", "Lock the mouse (Esc releases it)"], ["Wheel", "Zoom the map"], ["Right-drag", "Move the map"], ["F11 or Alt+Enter", "Full screen"], ["F3", "Pause"]],
  "igdb_slug": "age-of-empires-the-rise-of-rome",
+ "steamgriddb_id": 34247,
  "online": {"relay": "relay"},
  "saves": {"dir": "aoe1", "include": "^(savegame/|game\\d+\\.nfo$|learn/[^/]+\\.uh$)", "flag": "i"},
  "needs": ["src/build/web/aoe2.wasm", "iso/game/EMPIRESX.EXE"],
