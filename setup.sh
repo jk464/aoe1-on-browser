@@ -7,7 +7,7 @@
 #     the disc's own Setup under Wine. Remove iso/game/ to install it again.
 #   The music: a bin/cue image (zipped or not) of The Rise of Rome's disc, or the original Age of Empires disc.
 #     Without one the game has no music.
-#   Widescreen: your own UPatch_HD_*.zip, as downloaded. All 13 of its sizes, picked in the page's address
+#   Widescreen: your own UPatch_HD_*.zip, as downloaded. All 13 of its sizes and 2560x1600, picked in the page's address
 #     (?res=2560x1440); AOE1_RES (WxH, default 1920x1080) is the one used when it names none. Without it: 800x600 or
 #     1024x768.
 # Needs docker, git, 7z and python3. The Docker images take about 7 GB of disk.
@@ -78,18 +78,31 @@ cdaudio_aoe1() {
 # builds differ only in constants, so one lift (of AOE1_RES's, copied to game/) runs any; the page picks (?res=).
 # Again only when the zip or AOE1_RES changes (game/.upatch). To go back to the plain game: remove iso/game/.
 AOE1_RES=${AOE1_RES:-1920x1080}
+# Sizes UPatch has no build for are made from its build of the same width (docker/aoe1-upatch-height.py): 16:10 has its
+# own 1280x800, 1440x900, 1680x1050 and 1920x1200, and 2560x1600 from 2560x1440 (game/.upatch-taller).
+AOE1_TALLER=2560x1600 AOE1_TALLER_FROM=2560x1440 AOE1_TALLER_RESNUM=12
 upatch_aoe1() {
-  local d=iso z want
+  local d=iso z want base=$AOE1_RES
+  [[ $base == "$AOE1_TALLER" ]] && base=$AOE1_TALLER_FROM
   shopt -s nullglob nocaseglob; local zips=("$d"/UPatch_HD*.zip "$d"/UPatch*HD*.zip); shopt -u nullglob nocaseglob
   ((${#zips[@]})) || return 0
   z=${zips[0]}
   want="$(sha256sum "$z" | cut -d' ' -f1) $AOE1_RES all"   # all: every resolution in upatch/ (the page's ?res=)
-  [[ -f $d/game/.upatch && $(<"$d/game/.upatch") == "$want" && -f $d/game/EMPIRESX.UPM ]] && return 0
-  echo "UPatch HD from ${z##*/} at $AOE1_RES"
-  docker run --rm --network none --user "$(id -u):$(id -g)" -v "$HERE/$z:/upatch.zip:ro" -v "$HERE/$d/game:/game" \
-    -v "$HERE/docker/aoe1-upatch.sh:/aoe1-upatch.sh:ro" -v "$HERE/docker/aoe1-upatch-merge.py:/aoe1-upatch-merge.py:ro" \
-    aoe1-base:latest bash /aoe1-upatch.sh /upatch.zip /game "$AOE1_RES" | tail -1 || { echo "UPatch HD not applied"; return 1; }
-  printf '%s' "$want" > "$d/game/.upatch"
+  if [[ ! -f $d/game/.upatch || $(<"$d/game/.upatch") != "$want" || ! -f $d/game/EMPIRESX.UPM ]]; then
+    echo "UPatch HD from ${z##*/} at $AOE1_RES"
+    docker run --rm --network none --user "$(id -u):$(id -g)" -v "$HERE/$z:/upatch.zip:ro" -v "$HERE/$d/game:/game" \
+      -v "$HERE/docker/aoe1-upatch.sh:/aoe1-upatch.sh:ro" -v "$HERE/docker/aoe1-upatch-merge.py:/aoe1-upatch-merge.py:ro" \
+      aoe1-base:latest bash /aoe1-upatch.sh /upatch.zip /game "$base" | tail -1 || { echo "UPatch HD not applied"; return 1; }
+    printf '%s' "$want" > "$d/game/.upatch"
+  fi
+  want="$want $(sha256sum docker/aoe1-upatch-height.py | cut -d' ' -f1)"
+  [[ -f $d/game/.upatch-taller && $(<"$d/game/.upatch-taller") == "$want" ]] && return 0
+  docker run --rm --network none --user "$(id -u):$(id -g)" -v "$HERE/$d/game:/game" \
+    -v "$HERE/docker/aoe1-upatch-height.py:/aoe1-upatch-height.py:ro" aoe1-base:latest /opt/aoe2-recomp/venv/bin/python -I \
+    /aoe1-upatch-height.py /game "$AOE1_TALLER" "$AOE1_TALLER_FROM" "$AOE1_TALLER_RESNUM" \
+    || { echo "$AOE1_TALLER not made"; return 1; }
+  [[ $AOE1_RES == "$AOE1_TALLER" ]] && cp "$d/game/upatch/$AOE1_TALLER/upatch.ini" "$d/game/upatch.ini"
+  printf '%s' "$want" > "$d/game/.upatch-taller"
 }
 prep_aoe1() {
   local d=iso i img="" p t g

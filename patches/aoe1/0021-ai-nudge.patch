@@ -1,0 +1,165 @@
+aoe1: a computer player stuck at its population cap gets a House's room (aoe1-on-browser, 2026-12-17)
+
+src/linux/ainudge.c. On about one start in three a computer player reaches its population cap (a Town Center holds 4) and
+then builds no House for minutes, or for an hour (seen: score flat at 104 for 35 minutes; it recovered by itself at about
+1:00). In the cases looked at it has spent all its wood on something else at about 2 minutes and then has no wood income,
+so it cannot build the House that would let it train villagers to cut more. Not the build-list fault (0013), not autosave,
+not Path Finding, not the map size. Why the game does not place the House is not found yet.
+
+Single player only: a computer player whose population headroom (attribute 4) has been 0 for AOE1_AI_NUDGE seconds of
+game time (default 180; a healthy one takes 90 to 120; 0 = off) gets +4 headroom for the 30 wood of a House (as much of
+it as it has). Checked in the headless harness: a game that stalled at world population 7 until 3:20 got the nudge at 3:20
+and grew to 16 by 7:30; a saved game stuck for 35 minutes (is_it_broken) grew from 4 units to about 12 in 4 minutes. Healthy
+players are not touched. UPatch HD's EMPIRESX.EXE's addresses; with another exe it stays off.
+--- a/src/linux/main.c
++++ b/src/linux/main.c
+@@ -36,6 +36,7 @@
+ void autosave_install(const char *root);   /* autosave.c: a save every few minutes (patches/aoe1/0015) */
+ void qaprobe_install(void);     /* qaprobe.c: test commands from a file (patches/aoe1/0019) */
+ void zoom_install(void);
++void ainudge_install(void);     /* ainudge.c: a computer player stuck at its population cap gets a House's room (patches/aoe1/0021) */
+ void widescreen_init(void);        /* widescreen.c: AOE2_RESOLUTION=WxH custom mode */
+ int  widescreen_base_width(void);
+ 
+@@ -148,6 +149,7 @@
+     autosave_install(root);         /* last but the mouse: chains the poll hook too */
+     qaprobe_install();
+     zoom_install();
++    ainudge_install();
+ #ifdef __EMSCRIPTEN__
+     web_input_install();            /* Pointer Lock relative mouse bridge on the game thread */
+ #endif
+--- a/tools/native/native.mk
++++ b/tools/native/native.mk
+@@ -31,7 +31,7 @@
+ # few symbols the lifted code expects from them come from src/linux/runtime_glue.c.
+ RT_SRC  :=
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/qaprobe.c src/linux/zoom.c src/linux/widescreen.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/qaprobe.c src/linux/ainudge.c src/linux/zoom.c src/linux/widescreen.c \
+            src/net/dplay_net.c src/net/net_queue.c src/net/net_native.c
+ 
+ SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_ttf freetype2)
+--- a/tools/web/web.mk
++++ b/tools/web/web.mk
+@@ -29,7 +29,7 @@
+ $(PC)/win32hle/%.c: $(PC_COPY)/.patched ;
+ .SECONDARY:
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/qaprobe.c src/linux/zoom.c src/linux/widescreen.c src/web/web_fs.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/qaprobe.c src/linux/ainudge.c src/linux/zoom.c src/linux/widescreen.c src/web/web_fs.c \
+            src/net/dplay_net.c src/net/net_queue.c src/web/net_web.c
+ 
+ PORTS   := -sUSE_SDL=2 -sUSE_SDL_TTF=2 -sUSE_FREETYPE=1 -sUSE_ZLIB=1
+--- /dev/null
++++ b/src/linux/ainudge.c
+@@ -0,0 +1,109 @@
++/*
++ * ainudge.c: gets a computer player that never builds a House going again (aoe1-on-browser patches/aoe1/0021).
++ *
++ * The fault, seen on about one start in three: a computer player reaches its population cap (a Town Center holds 4), is
++ * then supposed to build a House, never does, and sits there for an hour with 4 units and wood and food unspent. A healthy
++ * one builds its first House 90 to 120 seconds after reaching the cap. Why it does not is not known yet; in the cases
++ * looked at the player had spent all its wood on something else at about 2 minutes and then had no wood income.
++ *
++ * What this does: a computer player (single player only, so never a desync) whose population headroom has been 0 for
++ * AOE1_AI_NUDGE seconds of game time (default 180, 0 = off) is given what a House gives, +4 headroom, for the 30 wood a
++ * House costs (as much of it as the player has: one that has spent its wood and has no one cutting more, which is what
++ * the seen cases look like, could otherwise never build the House that lets it train the villagers to cut it).
++ * Headroom is the player's attribute 4 (cap - population), the game's own training check reads it. A player that builds Houses itself never waits that long, so it is left alone.
++ *
++ * Only play counts: the world's clock moves (not paused, not in a menu). UPatch HD's EMPIRESX.EXE's addresses; with another
++ * exe it stays off (known_exe).
++ */
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "win32hle.h"
++
++#define GAME_PTR     0x00580E38u
++#define GAME_MODE    0x1B0u           /* 4: a game is being played */
++#define GAME_WORLD   0x3F4u
++#define GAME_SINGLE  0x97Du           /* byte: 1 in single player */
++#define WORLD_TIME   0x4u             /* ms of game time */
++#define WORLD_PLAYERS 0x40u           /* pointer to the players, slot 0 Gaia, slot 1 the player */
++#define PLAYER_ATTRS 0x50u            /* pointer to the player's attributes (floats) */
++#define SAVE_FN      0x0051E0C0u
++#define MAX_PLAYERS  9
++
++#define A_WOOD       1
++#define A_HEADROOM   4
++#define A_POP        11
++#define HOUSE_WOOD   30.0f
++#define HOUSE_ROOM   4.0f
++#define POP_CEILING  46.0f            /* the game's 50 limit: a House's room is not added near it */
++
++static void (*g_prev_poll)(void);
++static uint32_t g_wait_ms, g_last_tick, g_world, g_world_time;
++static uint32_t g_since[MAX_PLAYERS];  /* game time the player's headroom reached 0; 0 = it has room */
++static int g_known = -1;
++
++static int known_exe(void) {
++    static const uint8_t code[] = { 0x81,0xEC,0x2C,0x01,0x00,0x00, 0x8B,0x84,0x24,0x30,0x01,0x00,0x00, 0xC7,0x05,0x04,0xF8,0x55,0x00 };
++    for (size_t i = 0; i < sizeof code; i++) if (MEM8(SAVE_FN + i) != code[i]) return 0;
++    return 1;
++}
++
++static float *attrs_of(uint32_t player) {
++    uint32_t a = MEM32(player + PLAYER_ATTRS);
++    return a ? (float *)ADDR(a) : NULL;
++}
++
++static void look(void) {
++    uint32_t now = hle_ticks_ms(), dt = now - g_last_tick;
++    if (dt < 500) return;
++    g_last_tick = now;
++    uint32_t game = MEM32(GAME_PTR);
++    if (!game || MEM32(game + GAME_MODE) != 4 || MEM8(game + GAME_SINGLE) != 1) return;
++    uint32_t world = MEM32(game + GAME_WORLD);
++    if (!world) return;
++    if (g_known < 0 && !(g_known = known_exe()))
++        fprintf(stderr, "[ainudge] off: not the EMPIRESX.EXE it was made for (UPatch HD's)\n");
++    if (!g_known) return;
++    uint32_t t = MEM32(world + WORLD_TIME);
++    if (world != g_world || t < g_world_time) memset(g_since, 0, sizeof g_since);   /* another game: started or loaded */
++    int moved = t != g_world_time;
++    g_world = world, g_world_time = t;
++    if (!moved) return;
++    uint32_t list = MEM32(world + WORLD_PLAYERS);
++    if (!list) return;
++    uint32_t vt = MEM32(MEM32(list + 4));                /* what a player's first word is: the same for every one */
++    for (int i = 2; i < MAX_PLAYERS; i++) {              /* 0 is Gaia, 1 the human player */
++        uint32_t p = MEM32(list + 4 * i);
++        if (!p || MEM32(p) != vt) break;
++        float *at = attrs_of(p);
++        if (!at) continue;
++        if (at[A_POP] < 1 || at[A_HEADROOM] > 0) { g_since[i] = 0; continue; }   /* dead, or has room */
++        if (!g_since[i]) { g_since[i] = t ? t : 1; continue; }
++        if (t - g_since[i] < g_wait_ms) continue;
++        if (at[A_POP] >= POP_CEILING) continue;
++        float paid = at[A_WOOD] < HOUSE_WOOD ? at[A_WOOD] : HOUSE_WOOD;   /* it may have spent its wood: that is the deadlock */
++        at[A_WOOD] -= paid;
++        at[A_HEADROOM] += HOUSE_ROOM;
++        g_since[i] = 0;
++        fprintf(stderr, "[ainudge] player %d: at its cap of %d for %us, +%d room for %d wood (game time %u:%02u)\n", i,
++                (int)at[A_POP], g_wait_ms / 1000, (int)HOUSE_ROOM, (int)paid, t / 60000, t / 1000 % 60);
++    }
++}
++
++static void poll_hook(void) {
++    if (g_prev_poll) g_prev_poll();
++    look();
++}
++
++void ainudge_install(void) {
++    const char *v = getenv("AOE1_AI_NUDGE");
++    double s = v && *v ? atof(v) : 180;
++    if (!(s > 0)) { fprintf(stderr, "[ainudge] off\n"); return; }
++    if (s > 3600) s = 3600;
++    g_wait_ms = (uint32_t)(s * 1000);
++    g_prev_poll = hle_screen_poll_hook;
++    hle_screen_poll_hook = poll_hook;
++    fprintf(stderr, "[ainudge] a computer player stuck at its cap for %g s gets a House's room\n", s);
++}

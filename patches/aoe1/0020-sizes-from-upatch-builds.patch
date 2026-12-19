@@ -1,0 +1,75 @@
+aoe1: sizes made from UPatch HD's, 2560x1600 first (aoe1-on-browser)
+
+UPatch HD has 16:10 sizes up to 1920x1200. setup (docker/aoe1-upatch-height.py) makes 2560x1600 from its 2560x1440
+build, in upatch/2560x1600/ like the others, with upatch.ini naming the build it came from:
+
+- src/linux/upatch.c: a size that is not one of UPatch's 13 takes its ResNum from upatch/<WxH>/upatch.ini (up.dll
+  knows only its own: its EMPIRESX.EXE, which it hashes, is that build's too). An unknown size still falls back to
+  the default. The page needs nothing: it offers what upatch/ holds.
+
+--- a/src/linux/upatch.c
++++ b/src/linux/upatch.c
+@@ -173,6 +173,20 @@
+                                       "1366x768", "1440x900", "1600x900", "1680x1050", "1920x1080", "1920x1200",
+                                       "2560x1440" };
+ 
++/* The ResNum for a size: UPatch's build number, or for a size made from one of its builds (2560x1600, from 2560x1440:
++ * docker/aoe1-upatch-height.py, patches/aoe1/0020) that build's, from upatch/<WxH>/upatch.ini. -1: no such size. */
++static int up_res_num(const char *root, const char *size) {
++    for (int i = 0; i < (int)(sizeof up_res / sizeof *up_res); i++) if (!strcmp(up_res[i], size)) return i;
++    if (!*size || strspn(size, "0123456789x") != strlen(size)) return -1;
++    char p[4096], line[128];
++    snprintf(p, sizeof p, "%s/upatch/%s/upatch.ini", root, size);
++    FILE *f = fopen(p, "r");
++    int n = -1;
++    while (f && fgets(line, sizeof line, f)) sscanf(line, "ResNum=%d", &n);
++    if (f) fclose(f);
++    return n >= 0 && n < (int)(sizeof up_res / sizeof *up_res) ? n : -1;
++}
++
+ /* Whether files a and b hold the same bytes. */
+ static int same_file(const char *a, const char *b) {
+     FILE *x = fopen(a, "rb"), *y = fopen(b, "rb");
+@@ -215,23 +229,24 @@
+     char line[128];
+     while (f && fgets(line, sizeof line, f)) sscanf(line, "ResNum=%u", &res), sscanf(line, "Res=%31[0-9x]", dflt);
+     if (f) fclose(f);
+-    const char *want = getenv("AOE1_RES");
+-    int pick = -1;
+-    for (int i = 0; want && *want && i < (int)(sizeof up_res / sizeof *up_res); i++) if (!strcmp(up_res[i], want)) pick = i;
+-    if (want && *want && pick < 0) fprintf(stderr, "[upatch] no %s build: UPatch HD has 1024x768 to 2560x1440\n", want);
+-    for (int i = 0; pick < 0 && *dflt && i < (int)(sizeof up_res / sizeof *up_res); i++) if (!strcmp(up_res[i], dflt)) pick = i;
++    const char *want = getenv("AOE1_RES"), *size = want && *want ? want : dflt;
++    int pick = up_res_num(root, size);
++    if (pick < 0 && size == want) {
++        fprintf(stderr, "[upatch] no %s here (upatch/); %s instead\n", want, *dflt ? dflt : "the install's own");
++        pick = up_res_num(root, size = dflt);
++    }
+     if (pick >= 0) {
+-        snprintf(p, sizeof p, "%s/upatch/%s/EMPIRESX.UPM", root, up_res[pick]);
+-        snprintf(q, sizeof q, "%s/upatch/%s/EMPIRESX.EXE", root, up_res[pick]);
++        snprintf(p, sizeof p, "%s/upatch/%s/EMPIRESX.UPM", root, size);
++        snprintf(q, sizeof q, "%s/upatch/%s/EMPIRESX.EXE", root, size);
+         if (access(p, R_OK) == 0 && access(q, R_OK) == 0) {
+             char exe[4096];
+             snprintf(exe, sizeof exe, "%s/EMPIRESX.EXE", root);
+             if (!same_file(q, exe) && !copy_file(q, exe))
+-                fprintf(stderr, "[upatch] could not put the %s build's EMPIRESX.EXE at the root\n", up_res[pick]);
++                fprintf(stderr, "[upatch] could not put the %s build's EMPIRESX.EXE at the root\n", size);
+             snprintf(image, n, "%s", p);
+             res = (unsigned)pick;
+         } else {
+-            fprintf(stderr, "[upatch] %s is not in this install (upatch/); %s instead\n", up_res[pick], *dflt ? dflt : "its own");
++            fprintf(stderr, "[upatch] %s is not in this install (upatch/); its own instead\n", size);
+         }
+     }
+     /* up.dll refuses to start without screenshots/ ("Files missing or installation corrupted!"). It is empty in
+@@ -247,7 +262,6 @@
+     /* up.dll: the running exe must be <EXE Path>\EMPIRESX.EXE, compared by length, so no trailing backslash here
+      * (the exe is C:\EMPIRESX.EXE); and its files (data2\..., gamex\...) are opened relative to the current folder. */
+     hle_reg_set_string(HKLM, ROR_KEY, "EXE Path", "C:");
+-    fprintf(stderr, "[upatch] UPatch HD 1.2 R4, ResNum %u (%s), %s\n", res,
+-            res < sizeof up_res / sizeof *up_res ? up_res[res] : "?", image);
++    fprintf(stderr, "[upatch] UPatch HD 1.2 R4, ResNum %u, %s\n", res, image);
+     return 1;
+ }

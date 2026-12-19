@@ -17,7 +17,9 @@ the projects named here.
 
 - Menus, random maps, scenarios, campaigns with their cinematics, the scenario builder, saving and loading
 - The music, from the CD's audio tracks
-- Widescreen up to 2560x1440 with your own copy of UPatch HD
+- Widescreen up to 2560x1600 with your own copy of UPatch HD
+- Zoom on the map and a scale for the interface, typed text that shows, click-to-lock mouse, right-drag map panning
+- Computer players that no longer stall with no houses
 - Autosave every 5 minutes of play in single-player games (with UPatch HD only)
 
 Known gaps:

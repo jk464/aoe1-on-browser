@@ -1,0 +1,74 @@
+aoe1: a computer player that has not explored 2% of the map builds nothing: pass that gate after 2 minutes (aoe1-on-browser, 2026-12-17)
+
+src/linux/aigate.c, overrides.txt. UPatch HD's EMPIRESX.EXE 0x4E1CB0 is the computer player's "may I build yet?": false until the
+share of the map it has explored reaches its threshold (+0x430, 2 for every player). Every building, Houses included, waits for it.
+On a big map (Gigantic 250x250: 1250 tiles) a start whose villagers keep to the same patches sits at 1.8% for ever, stays at the
+Town Center's 4 people and builds no House (the "stuck at pop 4" stall, about 1 start in 3 there; is_it_broken: 35 minutes). Poking
+the threshold to 0 in that save made it build at once. The gate now counts as passed after AOE1_AI_GATE seconds of game time
+(default 120; 0 = the original behaviour); healthy players are unaffected (they pass it in about a minute). Supersedes 0021's nudge,
+which only worked around the result. Found with a logging wrapper on the AI's build loop (0x4B8110, action 0x11 at 0x4D1B70).
+--- a/tools/native/native.mk	2026-12-17 18:12:26.677945406 +0000
++++ b/tools/native/native.mk	2026-12-17 18:12:26.673587905 +0000
+@@ -31,7 +31,7 @@
+ # few symbols the lifted code expects from them come from src/linux/runtime_glue.c.
+ RT_SRC  :=
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/rdpan.c src/linux/qaprobe.c src/linux/ainudge.c src/linux/zoom.c src/linux/widescreen.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/rdpan.c src/linux/qaprobe.c src/linux/ainudge.c src/linux/aigate.c src/linux/zoom.c src/linux/widescreen.c \
+            src/net/dplay_net.c src/net/net_queue.c src/net/net_native.c
+ 
+ SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_ttf freetype2)
+--- a/tools/web/web.mk	2026-12-17 18:12:26.679108436 +0000
++++ b/tools/web/web.mk	2026-12-17 18:12:26.675321892 +0000
+@@ -29,7 +29,7 @@
+ $(PC)/win32hle/%.c: $(PC_COPY)/.patched ;
+ .SECONDARY:
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/rdpan.c src/linux/qaprobe.c src/linux/ainudge.c src/linux/zoom.c src/linux/widescreen.c src/web/web_fs.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/rdpan.c src/linux/qaprobe.c src/linux/ainudge.c src/linux/aigate.c src/linux/zoom.c src/linux/widescreen.c src/web/web_fs.c \
+            src/net/dplay_net.c src/net/net_queue.c src/web/net_web.c
+ 
+ PORTS   := -sUSE_SDL=2 -sUSE_SDL_TTF=2 -sUSE_FREETYPE=1 -sUSE_ZLIB=1
+--- a/tools/lift/overrides.txt	2026-12-17 18:12:26.680456235 +0000
++++ b/tools/lift/overrides.txt	2026-12-17 18:12:26.676630057 +0000
+@@ -9,3 +9,5 @@
+ #             (AoE1 EMPIRESX.EXE: the same code at 0x527E2B; aoe1-on-browser patches/aoe1)
+ 0x00525B0B    src/linux/aoc_inflate.c   sig=558bec53515256578b752089ae88ad00 the same, in UPatch HD's EMPIRESX.EXE
+ #             (aoe1-on-browser patches/aoe1/0011). Each applies only where its bytes are: the host's two are weak.
++0x004E1CB0    src/linux/aigate.c        sig=568bf18b863004000085c07f07b80100 the computer player's "may I build yet?" (explored share of the map >= its threshold):
++                                        wrapped by the host (aoe1-on-browser patches/aoe1/0023); the original runs first
+--- /dev/null	2026-12-11 13:16:16.686468553 +0000
++++ b/src/linux/aigate.c	2026-12-17 18:12:26.682875644 +0000
+@@ -0,0 +1,32 @@
++/*
++ * aigate.c - a computer player that never explores far enough builds nothing (aoe1-on-browser patches/aoe1/0023).
++ *
++ * UPatch HD's EMPIRESX.EXE, 0x4E1CB0 (fastcall, ecx = the computer player's AI): "may I build yet?". It is false until the
++ * share of the map the player has explored reaches the AI's threshold (the field at +0x430, 2 (%) for every player here);
++ * the explored count and the tile count (250 x 250 = 62500 on a Gigantic map) are at +0x1C/+0x20 of its map-coverage object.
++ * Every building, Houses included, waits for it (the AI's action 0x11, 0x4D1B70). On a big map 2% is about 1250 tiles:
++ * a player whose villagers keep to the same patches sits at 1.8% for ever, stays at the Town Center's 4 people and builds no
++ * House (seen in is_it_broken: 35 minutes; poking +0x430 to 0 made it build at once). A healthy start gets there in about a
++ * minute by walking to far food and wood.
++ * Here the gate is treated as passed once AOE1_AI_GATE seconds of game time are gone (default 120; 0 = off, the original).
++ * The lifted body is renamed sub_004E1CB0_lifted by overrides.txt; at another address the lift's own function wins (weak).
++ */
++#include <stdlib.h>
++
++#include "win32hle.h"
++
++__attribute__((weak)) void sub_004E1CB0_lifted(void);
++
++#define GAME 0x580E38u    /* UPatch HD's exe: game object; +0x3F4 world, whose +4 is the clock in ms */
++
++static int g_secs = -1;
++
++__attribute__((weak)) void sub_004E1CB0(void) {
++    if (!sub_004E1CB0_lifted) return;
++    sub_004E1CB0_lifted();
++    if (g_secs < 0) { const char *e = getenv("AOE1_AI_GATE"); g_secs = e && *e ? atoi(e) : 120; }
++    if (g_secs > 0 && (g_eax & 0xFF) == 0) {
++        uint32_t game = MEM32(GAME), world = game ? MEM32(game + 0x3F4) : 0;
++        if (world && MEM32(world + 4) >= (uint32_t)g_secs * 1000u) g_eax = 1;
++    }
++}

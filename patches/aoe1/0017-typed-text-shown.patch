@@ -1,0 +1,147 @@
+The text typed into a field shows as it is typed (the Save Game screen's name never did).
+
+The game's text fields are Win32 EDIT controls, drawn by src/linux/edit_overlay.c into the primary surface when the
+primary changed. On Windows the control paints itself; the game draws nothing for a key, so on a whole-screen dialog
+where nothing else moves (Save Game) the picture stayed as it was when the screen opened: an empty field, the caret at
+its start. Text was also drawn over what was drawn before, without taking that away. Now the fields are drawn over each
+frame shown (hle_screen_rgb_hook, as the host's cursor is), the cursor over them, and the primary is left alone.
+
+--- a/src/linux/edit_overlay.c
++++ b/src/linux/edit_overlay.c
+@@ -6,8 +6,9 @@
+  * primary; the game only draws the field's background. win32hle keeps the controls
+  * (their text, caret, focus) but composites no child window onto DirectDraw, so the
+  * typed text was invisible. This draws every visible EDIT control's text (and its
+- * caret when focused) into the primary each time the primary changes, then hands
+- * over to the presenter (screen.c's hook, chained).
++ * caret when focused) over each frame shown (screen.c's hle_screen_rgb_hook), not into
++ * the primary when that changes: a whole-screen dialog (Save Game) draws nothing while
++ * one types, so the name never showed (aoe1-on-browser patches/aoe1/0017).
+  */
+ #include <SDL.h>
+ #include <SDL_ttf.h>
+@@ -19,7 +20,6 @@
+ 
+ int hle_dd_frame(const uint8_t **px, int *w, int *h, int *pitch, int *bpp, const uint32_t **palette, unsigned *seq);
+ int hle_dd_surface_pixels(uint32_t obj, uint8_t **px, int *w, int *h, int *pitch, int *bpp);
+-extern void (*hle_dd_primary_hook)(void);
+ extern int (*hle_screen_rgb_hook)(uint32_t *px, int w, int h);
+ 
+ #define ES_PASSWORD 0x0020u
+@@ -28,10 +28,8 @@
+  * when the game draws none (aoe1-on-browser patches/aoe1). */
+ #define GUEST_MOUSE_POINTER_GLOBAL 0u
+ 
+-static void (*g_next)(void);
+ static int (*g_next_rgb)(uint32_t *px, int w, int h);
+ static TTF_Font *g_font;
+-static int g_busy;
+ 
+ static uint8_t nearest(const uint32_t *pal, int r, int g, int b) {
+     int best = 0, bd = 1 << 30;
+@@ -43,8 +41,9 @@
+     return (uint8_t)best;
+ }
+ 
+-/* ox, oy: what px[0] is on the screen (0, 0: px is the whole of it) */
+-static void draw_edit(uint8_t *px, int ox, int oy, int sw, int sh, int pitch, const uint32_t *pal, uint32_t hwnd) {
++/* Into px (8-bit, the palette's nearest to white) or rgb (XRGB), the other NULL; pitch in pixels.
++ * ox, oy: what its first pixel is on the screen (0, 0: it is the whole of it) */
++static void draw_edit(uint8_t *px, uint32_t *rgb, int ox, int oy, int sw, int sh, int pitch, const uint32_t *pal, uint32_t hwnd) {
+     int l, t, r, b;
+     if (!hle_window_screen_rect(hwnd, &l, &t, &r, &b) || r - l < 4 || b - t < 4) return;
+     l -= ox, r -= ox, t -= oy, b -= oy;
+@@ -55,7 +54,7 @@
+     if (hle_window_style(hwnd) & ES_PASSWORD) memset(text, '*', n);
+     else memcpy(text, src, n);
+     text[n] = 0;
+-    uint8_t ink = nearest(pal, 255, 255, 255);
++    uint8_t ink = px ? nearest(pal, 255, 255, 255) : 0;
+     int x0 = l + 3, h = TTF_FontHeight(g_font), y0 = t + ((b - t) - h) / 2;
+     if (n) {
+         SDL_Color white = { 255, 255, 255, 255 };
+@@ -65,7 +64,9 @@
+                 for (int x = 0; x < s->w; x++) {
+                     int dx = x0 + x, dy = y0 + y;
+                     if (dx < l || dx >= r - 2 || dy < t || dy >= b || dx >= sw || dy >= sh || dx < 0 || dy < 0) continue;
+-                    if (((uint8_t *)s->pixels)[y * s->pitch + x]) px[(size_t)dy * pitch + dx] = ink;
++                    if (!((uint8_t *)s->pixels)[y * s->pitch + x]) continue;
++                    if (px) px[(size_t)dy * pitch + dx] = ink;
++                    else rgb[(size_t)dy * pitch + dx] = 0xFFFFFFFFu;
+                 }
+             SDL_FreeSurface(s);
+         }
+@@ -79,29 +80,29 @@
+         text[caret] = save;
+         int cx = x0 + cw;
+         for (int y = y0; y < y0 + h && y < b && y < sh; y++)
+-            if (cx >= l && cx < r && cx < sw && cx >= 0 && y >= 0) px[(size_t)y * pitch + cx] = ink;
++            if (cx >= l && cx < r && cx < sw && cx >= 0 && y >= 0) {
++                if (px) px[(size_t)y * pitch + cx] = ink;
++                else rgb[(size_t)y * pitch + cx] = 0xFFFFFFFFu;
++            }
+     }
+ }
+ 
+-/* The fields over a part of the screen, x, y, w, h, copied to px: zoom.c's dialogs (patches/aoe1/0016) */
+-void edit_overlay_draw(uint8_t *px, int x, int y, int w, int h, int pitch, const uint32_t *pal) {
++/* The visible fields, drawn as draw_edit does (px and rgb NULL: only counted) */
++static int draw_edits(uint8_t *px, uint32_t *rgb, int x, int y, int w, int h, int pitch, const uint32_t *pal) {
+     uint32_t hw[256];
+-    if (!g_font || !pal) return;
+-    int n = hle_windows(hw, 256);
++    if (!g_font) return 0;
++    int n = hle_windows(hw, 256), found = 0;
+     for (int i = 0; i < n; i++)
+-        if (hle_window_is_edit(hw[i]) && hle_window_visible(hw[i])) draw_edit(px, x, y, w, h, pitch, pal, hw[i]);
++        if (hle_window_is_edit(hw[i]) && hle_window_visible(hw[i])) {
++            found++;
++            if (px || rgb) draw_edit(px, rgb, x, y, w, h, pitch, pal, hw[i]);
++        }
++    return found;
+ }
+ 
+-static void overlay(void) {
+-    const uint8_t *cpx; int w, h, pitch, bpp; const uint32_t *pal = NULL;
+-    if (g_busy || !g_font || !hle_dd_frame(&cpx, &w, &h, &pitch, &bpp, &pal, NULL) || bpp != 8 || !pal) return;
+-    g_busy = 1;
+-    uint32_t hw[256];
+-    int n = hle_windows(hw, 256);
+-    for (int i = 0; i < n; i++)
+-        if (hle_window_is_edit(hw[i]) && hle_window_visible(hw[i]))
+-            draw_edit((uint8_t *)cpx, 0, 0, w, h, pitch, pal, hw[i]);
+-    g_busy = 0;
++/* The fields over a part of the screen, x, y, w, h, copied to px: zoom.c's dialogs (patches/aoe1/0016) */
++void edit_overlay_draw(uint8_t *px, int x, int y, int w, int h, int pitch, const uint32_t *pal) {
++    if (pal) draw_edits(px, NULL, x, y, w, h, pitch, pal);
+ }
+ 
+ static void draw_arrow_fallback(uint32_t *px, int w, int h, int mx, int my) {
+@@ -191,22 +192,15 @@
+     if (g_next_rgb && g_next_rgb(px, w, h)) return 1;
+     uint32_t mp = GUEST_MOUSE_POINTER_GLOBAL ? MEM32(GUEST_MOUSE_POINTER_GLOBAL) : 0;
+     int mp_drew = mp && MEM32(mp) != 0 && MEM32(mp + 0x134) != 0 && MEM32(mp + 0x138) != 0;
+-    if (mp_drew || !hle_cursor_shown()) return 0;
+-    if (!px) return 1;
+-    draw_cursor_rgb(px, w, h);
+-    return 1;
+-}
+-
+-static void hook(void) {
+-    overlay();
+-    if (g_next) g_next();
++    int cursor = !mp_drew && hle_cursor_shown();
++    int edits = draw_edits(NULL, px, 0, 0, w, h, w, NULL);      /* under the cursor */
++    if (px && cursor) draw_cursor_rgb(px, w, h);
++    return cursor || edits;
+ }
+ 
+-/* After hle_screen_open, which installs the presenter's hook that this one chains. */
++/* After mciwnd.c's, whose hook (a video over everything) this one chains. */
+ void edit_overlay_install(void) {
+     hle_input_cursor(400, 300);
+-    g_next = hle_dd_primary_hook;
+-    hle_dd_primary_hook = hook;
+     g_next_rgb = hle_screen_rgb_hook;
+     hle_screen_rgb_hook = rgb_hook;
+     if (!TTF_WasInit() && TTF_Init() != 0) { fprintf(stderr, "[edit-overlay] TTF_Init: %s\n", TTF_GetError()); return; }

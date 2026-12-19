@@ -1,0 +1,154 @@
+aoe1: drag the map with the right mouse button (aoe1-on-browser, 2026-12-17)
+
+src/linux/rdpan.c wraps hle_input_mouse (the linker's --wrap, so no change to pcrecomp). A right press over the map view is held
+back; moved more than 6 pixels it becomes a pan of the player's view centre (the floats at player +0x118/+0x11C, tile coordinates;
+the isometric tile is 64x32 px) and never reaches the game; released unmoved it is sent as the click it was. UPatch HD's exe
+addresses. AOE1_RDPAN=0 turns it off natively. The page's help lists it.
+
+diff --git a/tools/native/native.mk b/tools/native/native.mk
+--- a/tools/native/native.mk
++++ b/tools/native/native.mk
+@@ -31,7 +31,7 @@
+ # few symbols the lifted code expects from them come from src/linux/runtime_glue.c.
+ RT_SRC  :=
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/qaprobe.c src/linux/ainudge.c src/linux/zoom.c src/linux/widescreen.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/rdpan.c src/linux/qaprobe.c src/linux/ainudge.c src/linux/zoom.c src/linux/widescreen.c \
+            src/net/dplay_net.c src/net/net_queue.c src/net/net_native.c
+ 
+ SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_ttf freetype2)
+@@ -49,7 +49,7 @@
+ APP_OBJ := $(patsubst src/%.c,$(OBJ)/app/%.o,$(APP_SRC))
+ 
+ $(BIN): $(GEN_OBJ) $(HLE_OBJ) $(RT_OBJ) $(APP_OBJ)
+-	$(CC) -o $@ $^ $(SDL_LIBS) -lz -lpthread -lm
++	$(CC) -o $@ $^ $(SDL_LIBS) -lz -lpthread -lm -Wl,--wrap=hle_input_mouse
+ 
+ $(OBJ)/gen/%.o: $(GEN)/%.c | $(PC_STAMP)
+ 	@mkdir -p $(dir $@)
+diff --git a/tools/web/web.mk b/tools/web/web.mk
+--- a/tools/web/web.mk
++++ b/tools/web/web.mk
+@@ -29,7 +29,7 @@
+ $(PC)/win32hle/%.c: $(PC_COPY)/.patched ;
+ .SECONDARY:
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/qaprobe.c src/linux/ainudge.c src/linux/zoom.c src/linux/widescreen.c src/web/web_fs.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/rdpan.c src/linux/qaprobe.c src/linux/ainudge.c src/linux/zoom.c src/linux/widescreen.c src/web/web_fs.c \
+            src/net/dplay_net.c src/net/net_queue.c src/web/net_web.c
+ 
+ PORTS   := -sUSE_SDL=2 -sUSE_SDL_TTF=2 -sUSE_FREETYPE=1 -sUSE_ZLIB=1
+@@ -41,7 +41,7 @@
+ 
+ # The fonts win32hle's GDI and the edit overlay look for (Liberation, SIL OFL 1.1)
+ FONTS   := /usr/share/fonts/truetype/liberation
+-LDFLAGS := -O2 -mtail-call -pthread -sPROXY_TO_PTHREAD -sWASMFS $(PORTS) \
++LDFLAGS := -O2 -mtail-call -pthread -Wl,--wrap=hle_input_mouse -sPROXY_TO_PTHREAD -sWASMFS $(PORTS) \
+            -sGLOBAL_BASE=16777216 -sINITIAL_MEMORY=1024MB -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=2048MB \
+            -sSTACK_SIZE=16MB -sDEFAULT_PTHREAD_STACK_SIZE=8MB -sPTHREAD_POOL_SIZE=8 \
+            -sEXIT_RUNTIME -sMODULARIZE -sEXPORT_NAME=AoE2 -sENVIRONMENT=web,worker \
+diff --git a/web/index.html b/web/index.html
+--- a/web/index.html
++++ b/web/index.html
+@@ -888,6 +888,7 @@
+       <dt>F3 / F4</dt><dd>Pause game / toggle Scoreboard (in-game)</dd>
+       <dt>F10 / Esc</dt><dd>In-game menu / close lobby overlay / skip intro</dd>
+       <dt>F11 / Alt+Enter</dt><dd>Toggle fullscreen mode</dd>
++      <dt>Right-drag</dt><dd>Drag the map with the right mouse button (a right click without moving still gives orders)</dd>
+       <dt>F12</dt><dd>Cycle scaling filter (Smooth / Sharp / CRT)</dd>
+       <dt>Alt+M</dt><dd>Mute / unmute game audio</dd>
+       <dt>Alt+H</dt><dd>Show / hide the top bar (it also appears when the mouse rests on the top edge)</dd>
+diff --git a/src/linux/rdpan.c b/src/linux/rdpan.c
+new file mode 100644
+--- /dev/null
++++ b/src/linux/rdpan.c
+@@ -0,0 +1,89 @@
++/*
++ * rdpan.c - drag the map with the right mouse button (aoe1-on-browser patches/aoe1; a Definitive Edition control).
++ *
++ * Wraps hle_input_mouse (the linker's --wrap: every message the host feeds the game passes here, in game pixels). A right button
++ * pressed over the map view is held back; moved more than a few pixels it becomes a pan and never reaches the game, released
++ * without moving it is sent as the click it was (the press, then the release). The pan sets the player's view centre, the floats
++ * at player +0x118/+0x11C (tile coordinates; the game's own scroll keys and minimap write them, the view follows each frame):
++ * the isometric tile is 64x32 pixels, X = (x - y) * 32, Y = (x + y) * 16, so a drag of (dX, dY) pixels moves the centre by
++ * -((dX / 32 + dY / 16) / 2, (dY / 16 - dX / 32) / 2). UPatch HD's exe addresses. AOE1_RDPAN=0 turns it off (natively).
++ */
++#include <stdlib.h>
++
++#include "win32hle.h"
++
++#define GAME_PTR   0x00580E38u
++#define GAME_MODE  0x1B0u            /* 4: a game is being played */
++#define GAME_WORLD 0x3F4u
++#define WORLD_PLRS 0x40u             /* array of players */
++#define WORLD_ME   0x7Cu             /* short: this player's index */
++#define WORLD_MAP  0x28u
++#define OPEN_DLG   0x005830F0u       /* the open dialog, 0 without one */
++#define PANEL_NOW  0x005830F4u
++#define SCREEN_VIEW 0x4B8u           /* the game screen's map view */
++#define P_X 0x0Cu
++#define P_Y 0x10u
++#define P_W 0x14u
++#define P_H 0x18u
++#define CAM_X 0x118u
++#define CAM_Y 0x11Cu
++#define WM_MOUSEMOVE 0x0200u
++#define WM_RBUTTONDOWN 0x0204u
++#define WM_RBUTTONUP 0x0205u
++#define THRESHOLD 6
++
++void __real_hle_input_mouse(uint32_t message, int sx, int sy);
++
++static int g_on = -1;
++static int g_state;                  /* 0 idle, 1 right button held back, 2 panning */
++static int g_dx0, g_dy0, g_lx, g_ly;
++
++static float getf(uint32_t a) { uint32_t v = MEM32(a); float f; __builtin_memcpy(&f, &v, 4); return f; }
++static void putf(uint32_t a, float f) { uint32_t v; __builtin_memcpy(&v, &f, 4); MEM32(a) = v; }
++
++/* the player's struct if a game is on and (x, y) is over the map view, else 0 */
++static uint32_t over_map(int x, int y) {
++    uint32_t game = MEM32(GAME_PTR);
++    if (!game || MEM32(game + GAME_MODE) != 4 || MEM32(OPEN_DLG)) return 0;
++    uint32_t scr = MEM32(PANEL_NOW), view = scr ? MEM32(scr + SCREEN_VIEW) : 0, world = MEM32(game + GAME_WORLD);
++    if (!view || !world) return 0;
++    int vx = (int)MEM32(view + P_X), vy = (int)MEM32(view + P_Y), vw = (int)MEM32(view + P_W), vh = (int)MEM32(view + P_H);
++    if (x < vx || y < vy || x >= vx + vw || y >= vy + vh) return 0;
++    int me = (int16_t)MEM16(world + WORLD_ME);
++    return me >= 0 ? MEM32(MEM32(world + WORLD_PLRS) + 4 * (uint32_t)me) : 0;
++}
++
++static void pan(int dx, int dy) {
++    uint32_t game = MEM32(GAME_PTR), world = game ? MEM32(game + GAME_WORLD) : 0, map = world ? MEM32(world + WORLD_MAP) : 0;
++    int me = world ? (int16_t)MEM16(world + WORLD_ME) : -1;
++    uint32_t p = me >= 0 ? MEM32(MEM32(world + WORLD_PLRS) + 4 * (uint32_t)me) : 0;
++    if (!p || !map) return;
++    float cx = getf(p + CAM_X) - ((dx / 32.0f + dy / 16.0f) / 2), cy = getf(p + CAM_Y) - ((dy / 16.0f - dx / 32.0f) / 2);
++    float w = (float)MEM32(map + 8), h = (float)MEM32(map + 0xC);
++    if (cx < 0) cx = 0; else if (cx > w - 1) cx = w - 1;
++    if (cy < 0) cy = 0; else if (cy > h - 1) cy = h - 1;
++    putf(p + CAM_X, cx), putf(p + CAM_Y, cy);
++}
++
++void __wrap_hle_input_mouse(uint32_t message, int sx, int sy) {
++    if (g_on < 0) { const char *e = getenv("AOE1_RDPAN"); g_on = !(e && *e == '0'); }
++    if (!g_on) { __real_hle_input_mouse(message, sx, sy); return; }
++    if (message == WM_RBUTTONDOWN && g_state == 0 && over_map(sx, sy)) {
++        g_state = 1, g_dx0 = g_lx = sx, g_dy0 = g_ly = sy;           /* held back until it is known what it is */
++        return;
++    }
++    if (g_state == 1 && message == WM_MOUSEMOVE) {
++        int ax = sx - g_dx0, ay = sy - g_dy0;
++        if (ax * ax + ay * ay < THRESHOLD * THRESHOLD) { __real_hle_input_mouse(message, sx, sy); return; }
++        g_state = 2;                                                 /* a drag: from here on the game sees none of it */
++    }
++    if (g_state == 2) {
++        if (message == WM_MOUSEMOVE) { pan(sx - g_lx, sy - g_ly), g_lx = sx, g_ly = sy; return; }
++        if (message == WM_RBUTTONUP) { g_state = 0; return; }
++    }
++    if (g_state == 1 && message == WM_RBUTTONUP) {                   /* a click: the game gets it as it was */
++        g_state = 0;
++        __real_hle_input_mouse(WM_RBUTTONDOWN, g_dx0, g_dy0);
++    }
++    __real_hle_input_mouse(message, sx, sy);
++}

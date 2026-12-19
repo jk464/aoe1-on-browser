@@ -1,0 +1,306 @@
+aoe1: a test probe for the native build (aoe1-on-browser, 2026-12-16)
+
+src/linux/qaprobe.c, off unless AOE1_QA=<file> is set. At each poll of the host's hook (between two frames) it runs the
+commands in that file and removes it; answers go to stderr as "[qa] ...". Commands: type N, types, objs [TYPE], mem A N,
+ch A o1 o2.. (follow pointers, stops at null), dump A LEN FILE, find V LO HI, find2 V1 V2 LO HI, near X Y R (objects on the tile lists), poke A V [b|w], and move X Y ID.. (a walk order for
+player 1's units through the game's own order builder at 0x42B730; the one command that changes the game). A crash prints the
+fault address and a host stack. Otherwise it reads the game's memory. UPatch HD's exe
+addresses. Used by tools/aoe1-qa (see CLAUDE.md, "aoe1 QoL work and the headless test harness"); not needed in a deployed
+build, but harmless: with AOE1_QA unset it installs no hook.
+
+diff --git a/src/linux/main.c b/src/linux/main.c
+index d97e58f..bd1c59b 100644
+--- a/src/linux/main.c
++++ b/src/linux/main.c
+@@ -34,6 +34,7 @@ void ddraw_debug_register(void);   /* ddraw_debug.c: AOE2_TRACE_BLT / AOE2_DUMP_
+ void upatch_register(void);        /* upatch.c: UPatch HD's up.dll (aoe1-on-browser patches/aoe1/0011) */
+ int  upatch_seed_registry(const char *root, char *image, size_t n);
+ void autosave_install(const char *root);   /* autosave.c: a save every few minutes (patches/aoe1/0015) */
++void qaprobe_install(void);     /* qaprobe.c: test commands from a file (patches/aoe1/0019) */
+ void zoom_install(void);
+ void widescreen_init(void);        /* widescreen.c: AOE2_RESOLUTION=WxH custom mode */
+ int  widescreen_base_width(void);
+@@ -145,6 +146,7 @@ int main(int argc, char **argv) {
+     edit_overlay_install();         /* EDIT controls over the picture (chains screen.c's hook) */
+     dplay_net_install();            /* DirectPlay's messages, taken at each pump (chains the poll hook) */
+     autosave_install(root);         /* last but the mouse: chains the poll hook too */
++    qaprobe_install();
+     zoom_install();
+ #ifdef __EMSCRIPTEN__
+     web_input_install();            /* Pointer Lock relative mouse bridge on the game thread */
+diff --git a/src/linux/qaprobe.c b/src/linux/qaprobe.c
+new file mode 100644
+index 0000000..05fc9da
+--- /dev/null
++++ b/src/linux/qaprobe.c
+@@ -0,0 +1,244 @@
++/*
++ * qaprobe.c: a test probe for the native build (aoe1-on-browser patches/aoe1/0019). Off unless AOE1_QA=<file> is set.
++ *
++ * Each time the host's poll hook runs (between two frames), if <file> exists its lines are run as commands and the file is
++ * removed; answers go to stderr (the session's game.log). It reads and, for `order`, acts through the game's own
++ * functions; the game's data is not otherwise changed. UPatch HD's exe addresses.
++ *
++ *   type N            player 1's unit type N: its fields as words and the floats at +0x30/+0x34 (size radius)
++ *   objs [TYPE]       player 1's objects (of that type id): pointer, id, type, x, y, state
++ *   types             every player-1 unit type: id, type byte (+4), class (+0x14), radius (+0x30), name pointer's text
++ *   dump ADDR LEN FILE  guest memory to a file (diff two dumps to see what the game changed)
++ *   move X Y ID..     order those unit ids to walk to tile X,Y, through the game's own order builder (0x42B730, thiscall on the
++ *                     command issuer = world+0x58: (unit pointer array, count, target object or 0, x, y); it makes the UPatch-format
++ *                     command and sends it). The replays' older buffer layout is NOT accepted by this exe.
++ *   mem ADDR N        N words of guest memory
++ *   ch A o1 o2 ...    follow pointers: a = U(A); then a = U(a + o) for each o; prints the final pointer
++ */
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "win32hle.h"
++#include "recomp_types.h"
++
++#define GAME_PTR   0x00580E38u
++#define GAME_MODE  0x1B0u
++#define GAME_WORLD 0x3F4u
++
++static void (*g_prev_poll)(void);
++static const char *g_file;
++
++static uint32_t U(uint32_t a) { return MEM32(a); }
++static int S(uint32_t a) { return (int16_t)MEM16(a); }
++static int B(uint32_t a) { return MEM8(a); }
++static float F(uint32_t a) { uint32_t v = MEM32(a); float f; memcpy(&f, &v, 4); return f; }
++
++static uint32_t player(int i) {
++    uint32_t game = U(GAME_PTR), w = game ? U(game + GAME_WORLD) : 0;
++    return w ? U(U(w + 0x40) + 4 * i) : 0;
++}
++
++static void cmd_type(int n) {
++    uint32_t p = player(1), m = p ? U(U(p + 0x24) + 4 * n) : 0;
++    if (!m) { fprintf(stderr, "[qa] no type %d\n", n); return; }
++    fprintf(stderr, "[qa] type %d at %08x: class %d, radius %.3f x %.3f\n", n, m, S(m + 0x14), F(m + 0x30), F(m + 0x34));
++    for (int o = 0; o < 0x200; o += 16)
++        fprintf(stderr, "[qa]  +%03x %08x %08x %08x %08x\n", o, U(m + o), U(m + o + 4), U(m + o + 8), U(m + o + 12));
++}
++
++static void cmd_types(void) {
++    uint32_t p = player(1);
++    if (!p) { fprintf(stderr, "[qa] no game\n"); return; }
++    for (int j = 0; j < S(p + 0x22); j++) {
++        uint32_t m = U(U(p + 0x24) + 4 * j);
++        if (!m) continue;
++        char nm[40] = ""; uint32_t np = U(m + 0x20);
++        for (int i = 0; np && i < 39 && B(np + i) >= 32; i++) nm[i] = (char)B(np + i);
++        fprintf(stderr, "[qa] T %d type %d class %d r %.2f %s\n", j, B(m + 4), S(m + 0x14), F(m + 0x30), nm);
++    }
++}
++
++static void cmd_objs(int type, int pl) {
++    uint32_t p = player(pl);
++    if (!p) { fprintf(stderr, "[qa] no game\n"); return; }
++    for (int l = 0x28; l <= 0x2C; l += 4) {
++        uint32_t L = U(p + l);
++        for (uint32_t nd = L ? U(L + 4) : 0; nd; nd = U(nd + 4)) {
++            uint32_t o = U(nd), m = o ? U(o + 8) : 0;
++            if (!m) continue;
++            int t = S(m + 0x10);
++            if (type >= 0 && t != type) continue;
++            fprintf(stderr, "[qa] obj %08x id %d type %d class %d at %.2f,%.2f state %d\n", o, (int)U(o + 4), t, B(o + 0x4E), F(o + 0x38), F(o + 0x3C), B(o + 0x48));
++        }
++    }
++}
++
++/* near X Y R: every object on the tile lists within R tiles of X,Y (any player, gaia too) */
++static void cmd_near(char *line) {
++    float x, y, r;
++    if (sscanf(line, "%*s %f %f %f", &x, &y, &r) != 3) return;
++    uint32_t game = U(GAME_PTR), w = game ? U(game + GAME_WORLD) : 0, map = w ? U(w + 0x28) : 0;
++    if (!map) { fprintf(stderr, "[qa] no map\n"); return; }
++    uint32_t rows = U(map + 0x8D8C), W = U(map + 8), H = U(map + 0xC);
++    for (int ty = (int)(y - r); ty <= (int)(y + r); ty++)
++        for (int tx = (int)(x - r); tx <= (int)(x + r); tx++) {
++            if (tx < 0 || ty < 0 || tx >= (int)W || ty >= (int)H) continue;
++            uint32_t tile = U(rows + 4 * ty) + 0x18 * tx;
++            for (uint32_t nd = U(tile + 0x10); nd; nd = U(nd + 4)) {
++                uint32_t o = U(nd), m = o ? U(o + 8) : 0;
++                if (!m) continue;
++                fprintf(stderr, "[qa] near tile %d,%d obj %08x id %d type %d kind %d at %.2f,%.2f z %.2f owner %d\n", tx, ty, o, (int)U(o + 4),
++                        S(m + 0x10), B(o + 0x4E), F(o + 0x38), F(o + 0x3C), F(o + 0x40), (int)(int16_t)S(o + 0x4A));
++            }
++        }
++}
++
++static void cmd_chain(char *rest) {
++    char *tok = strtok(rest, " \t\n");
++    if (!tok) return;
++    uint32_t a = U((uint32_t)strtoul(tok, NULL, 0));
++    while ((tok = strtok(NULL, " \t\n"))) {
++        if (!a) { fprintf(stderr, "[qa] ch: null pointer before +%s\n", tok); return; }
++        a = U(a + (uint32_t)strtoul(tok, NULL, 0));
++    }
++    fprintf(stderr, "[qa] ch = %08x\n", a);
++}
++
++extern void mach_enter(void), mach_leave(void);
++#define ISSUER_OFF 0x58u             /* world + 0x58: the object whose methods build commands (its +0x14 is the comm object) */
++#define ORDER_FN   0x0042B730u       /* thiscall(units[], count, target object, x, y) ret 0x14: a move/work order */
++
++static uint32_t find_obj(uint32_t player, uint32_t id) {
++    for (int l = 0x28; l <= 0x2C; l += 4) {
++        uint32_t L = U(player + l);
++        for (uint32_t nd = L ? U(L + 4) : 0; nd; nd = U(nd + 4)) {
++            uint32_t o = U(nd);
++            if (o && U(o + 4) == id) return o;
++        }
++    }
++    return 0;
++}
++
++static void cmd_move(char *rest) {
++    uint32_t game = U(GAME_PTR), w = game ? U(game + GAME_WORLD) : 0, p = player(1);
++    uint32_t issuer = w ? U(w + ISSUER_OFF) : 0;
++    if (!issuer || !p) { fprintf(stderr, "[qa] no issuer\n"); return; }
++    char *tok = strtok(rest, " \t\n");
++    float x = tok ? (float)atof(tok) : 0; tok = strtok(NULL, " \t\n");
++    float y = tok ? (float)atof(tok) : 0;
++    uint32_t objs[64]; int n = 0;
++    while (n < 64 && (tok = strtok(NULL, " \t\n"))) {
++        uint32_t o = find_obj(p, (uint32_t)strtoul(tok, NULL, 0));
++        if (o) objs[n++] = o; else fprintf(stderr, "[qa] no unit %s\n", tok);
++    }
++    if (!n) return;
++    uint32_t *g = hle_alloc(4 * n);
++    memcpy(g, objs, 4 * n);
++    uint32_t xb, yb; memcpy(&xb, &x, 4), memcpy(&yb, &y, 4);
++    uint32_t a[5] = { hle_va(g), (uint32_t)n, 0, xb, yb };
++    fprintf(stderr, "[qa] move: issuer %08x w %08x units %08x n %d\n", issuer, w, hle_va(g), n);
++    mach_enter();                     /* at depth 0 it loads the saved registers, so ecx must be set after it */
++    g_ecx = issuer;
++    hle_call_guest(ORDER_FN, 5, a);
++    mach_leave();
++    hle_free(g);
++    fprintf(stderr, "[qa] move %d unit(s) to %.2f,%.2f: issued\n", n, x, y);
++}
++
++static void cmd_dump(char *line) {
++    unsigned a, n; char fn[200];
++    if (sscanf(line, "%*s %i %i %199s", &a, &n, fn) != 3) return;
++    FILE *f = fopen(fn, "wb");
++    if (!f) { fprintf(stderr, "[qa] cannot write %s\n", fn); return; }
++    fwrite((const char *)g_mem_base + a, 1, n, f);
++    fclose(f);
++    fprintf(stderr, "[qa] dumped %u bytes from %08x to %s\n", n, a, fn);
++}
++
++static void cmd_find(char *line) {
++    unsigned v, lo, hi, n = 0;
++    if (sscanf(line, "%*s %i %i %i", &v, &lo, &hi) != 3) return;
++    for (uint32_t a = lo & ~3u; a + 4 <= hi && n < 40; a += 4)
++        if (U(a) == v) { fprintf(stderr, "[qa] find %08x at %08x\n", v, a); n++; }
++    fprintf(stderr, "[qa] find: %u hit(s)\n", n);
++}
++
++static void cmd_poke(char *line) {   /* poke ADDR VALUE [b|w]: write a guest dword (or byte/word) */
++    unsigned a, v; char w = 'd';
++    if (sscanf(line, "%*s %i %i %c", &a, &v, &w) < 2) return;
++    if (w == 'b') *(uint8_t *)ADDR(a) = (uint8_t)v; else if (w == 'w') *(uint16_t *)ADDR(a) = (uint16_t)v; else *(uint32_t *)ADDR(a) = v;
++    fprintf(stderr, "[qa] poke %08x = %x\n", a, v);
++}
++
++static void cmd_find2(char *line) {    /* find2 V1 V2 LO HI: adjacent dwords V1,V2 */
++    unsigned v1, v2, lo, hi, n = 0;
++    if (sscanf(line, "%*s %i %i %i %i", &v1, &v2, &lo, &hi) != 4) return;
++    for (uint32_t a = lo & ~3u; a + 8 <= hi && n < 60; a += 4)
++        if (U(a) == v1 && U(a + 4) == v2) { fprintf(stderr, "[qa] find2 at %08x\n", a); n++; }
++    fprintf(stderr, "[qa] find2: %u hit(s)\n", n);
++}
++
++static void run(char *line) {
++    char c[16] = ""; unsigned a = 0, b = 0;
++    int n = sscanf(line, "%15s %i %i", c, &a, &b);
++    if (n < 1) return;
++    if (!strcmp(c, "find2")) { cmd_find2(line); return; }
++    if (!strcmp(c, "near")) { cmd_near(line); return; }
++    if (!strcmp(c, "poke")) { cmd_poke(line); return; }
++    if (!strcmp(c, "find")) { cmd_find(line); return; }
++    if (!strcmp(c, "move")) { cmd_move(line + 4); return; }
++    if (!strcmp(c, "dump")) { cmd_dump(line); return; }
++    if (!strcmp(c, "types")) { cmd_types(); return; }
++    if (!strcmp(c, "ch")) { cmd_chain(line + 2); return; }
++    if (!strcmp(c, "type") && n >= 2) cmd_type((int)a);
++    else if (!strcmp(c, "objs")) cmd_objs(n >= 2 ? (int)a : -1, n >= 3 ? (int)b : 1);
++    else if (!strcmp(c, "attrs")) {   /* attrs P: player P's attribute floats 0..11 */
++        uint32_t p = player((int)a), at = p ? U(p + 0x50) : 0;
++        if (at) { fprintf(stderr, "[qa] attrs %d:", (int)a); for (int i = 0; i < 12; i++) fprintf(stderr, " %.0f", F(at + 4 * i)); fprintf(stderr, "\n"); }
++    }
++    else if (!strcmp(c, "mem") && n >= 3) for (unsigned i = 0; i < b; i++) fprintf(stderr, "[qa] %08x: %08x\n", a + 4 * i, U(a + 4 * i));
++    else fprintf(stderr, "[qa] ? %s", line);
++}
++
++static void poll_hook(void) {
++    if (g_prev_poll) g_prev_poll();
++    FILE *f = fopen(g_file, "r");
++    if (!f) return;
++    char line[256];
++    unlink(g_file);
++    uint32_t game = U(GAME_PTR);
++    if (!game || U(game + GAME_MODE) != 4) {          /* outside a game only poke and mem work (set a flag before the game starts) */
++        int any = 0;
++        while (fgets(line, sizeof line, f)) if (!strncmp(line, "poke", 4) || !strncmp(line, "mem", 3)) run(line), any = 1;
++        if (!any) fprintf(stderr, "[qa] not in a game\n");
++    } else while (fgets(line, sizeof line, f)) run(line);
++    fclose(f);
++    fprintf(stderr, "[qa] done\n");
++}
++
++#ifndef __EMSCRIPTEN__   /* a crash report with the host stack: native only (no execinfo.h in the web build) */
++#include <signal.h>
++#include <execinfo.h>
++static void on_crash(int sig, siginfo_t *si, void *uc) {
++    (void)uc;
++    fprintf(stderr, "[qa] CRASH signal %d at %p (guest %08x); host stack:\n", sig, si->si_addr, (uint32_t)((uintptr_t)si->si_addr - g_mem_base));
++    void *bt[24]; int n = backtrace(bt, 24); backtrace_symbols_fd(bt, n, 2);
++    _exit(139);
++}
++#endif
++
++void qaprobe_install(void) {
++    g_file = getenv("AOE1_QA");
++    if (!g_file || !*g_file) return;
++    g_prev_poll = hle_screen_poll_hook;
++    hle_screen_poll_hook = poll_hook;
++#ifndef __EMSCRIPTEN__
++    struct sigaction sa; memset(&sa, 0, sizeof sa);
++    sa.sa_sigaction = on_crash, sa.sa_flags = SA_SIGINFO;
++    sigaction(SIGSEGV, &sa, NULL), sigaction(SIGBUS, &sa, NULL), sigaction(SIGABRT, &sa, NULL);
++#endif
++    fprintf(stderr, "[qa] probe on, commands from %s\n", g_file);
++}
+diff --git a/tools/native/native.mk b/tools/native/native.mk
+index 3d6b872..c8a5ee3 100644
+--- a/tools/native/native.mk
++++ b/tools/native/native.mk
+@@ -31,7 +31,7 @@ $(PC)/win32hle/%.c $(PC)/win32hle/%.h $(PC)/recomp32/%.h: $(PC_STAMP) ;
+ # few symbols the lifted code expects from them come from src/linux/runtime_glue.c.
+ RT_SRC  :=
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/zoom.c src/linux/widescreen.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/qaprobe.c src/linux/zoom.c src/linux/widescreen.c \
+            src/net/dplay_net.c src/net/net_queue.c src/net/net_native.c
+ 
+ SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_ttf freetype2)
+diff --git a/tools/web/web.mk b/tools/web/web.mk
+index 1b716b7..c209f6f 100644
+--- a/tools/web/web.mk
++++ b/tools/web/web.mk
+@@ -29,7 +29,7 @@ HLE_SRC := $(addprefix $(PC)/win32hle/,$(notdir $(filter-out %_selftest.c,$(wild
+ $(PC)/win32hle/%.c: $(PC_COPY)/.patched ;
+ .SECONDARY:
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/zoom.c src/linux/widescreen.c src/web/web_fs.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/qaprobe.c src/linux/zoom.c src/linux/widescreen.c src/web/web_fs.c \
+            src/net/dplay_net.c src/net/net_queue.c src/web/net_web.c
+ 
+ PORTS   := -sUSE_SDL=2 -sUSE_SDL_TTF=2 -sUSE_FREETYPE=1 -sUSE_ZLIB=1

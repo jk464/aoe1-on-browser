@@ -1,0 +1,95 @@
+A click on the game takes the mouse (pointer lock), so the screen's edges scroll the map without Alt+L first. Esc or
+Alt+L lets it go; the next click on the game takes it again. The click itself still reaches the game: press and
+release both go in by web_input_button, as SDL would otherwise see a press without its release.
+
+--- a/web/index.html
++++ b/web/index.html
+@@ -847,7 +847,7 @@
+     <div id="load-sub"></div>
+     <button id="retry-btn" class="primary" hidden style="margin-top:12px">Retry</button>
+     <div class="load-tips">
+-      <kbd>Esc</kbd> Skip intro / close lobby · <kbd>F11</kbd> Fullscreen · <kbd>F12</kbd> Scaling · <kbd>Alt+M</kbd> Mute · <kbd>Alt+L</kbd> Lock mouse · <kbd>Alt+H</kbd> Top bar
++      <kbd>Esc</kbd> Skip intro / close lobby · <kbd>F11</kbd> Fullscreen · <kbd>F12</kbd> Scaling · <kbd>Alt+M</kbd> Mute · <kbd>Click</kbd> Lock mouse (<kbd>Esc</kbd> releases) · <kbd>Alt+H</kbd> Top bar
+     </div>
+   </div>
+ </div>
+@@ -891,7 +891,7 @@
+       <dt>F12</dt><dd>Cycle scaling filter (Smooth / Sharp / CRT)</dd>
+       <dt>Alt+M</dt><dd>Mute / unmute game audio</dd>
+       <dt>Alt+H</dt><dd>Show / hide the top bar (it also appears when the mouse rests on the top edge)</dd>
+-      <dt>Alt+L</dt><dd>Lock / unlock mouse for edge scrolling (Esc to release)</dd>
++      <dt>Click / Alt+L</dt><dd>A click on the game locks the mouse to it, for edge scrolling; Esc or Alt+L releases it</dd>
+       <dt>Mouse wheel</dt><dd>Zoom the map in and out (also Alt+Plus, Alt+Minus; Alt+0 for 100%)</dd>
+       <dt>H / .</dt><dd>Select Town Center / cycle Idle Villager (in-game)</dd>
+       <dt>Enter</dt><dd>In-game multiplayer chat</dd>
+--- a/web/page.js
++++ b/web/page.js
+@@ -1843,6 +1843,7 @@
+ }
+ 
+ let pointerLocked = false;
++let lockAsked = false, lockHintShown = false;   // lockAsked: by Alt+L or the button, not by a click on the game
+ let plFracX = 0, plFracY = 0;
+ const lockedButtonsDown = new Set();
+ 
+@@ -1860,6 +1861,7 @@
+     return;
+   }
+   if (!gameRunning || !$('setup').hidden || !$('help-overlay').hidden) return;
++  lockAsked = true;
+   try {
+     const res = sdl.requestPointerLock?.();
+     if (res && typeof res.catch === 'function') {
+@@ -1870,6 +1872,13 @@
+   }
+ }
+ 
++// A click on the game takes the mouse, as a full-screen game does. The browser may refuse (Chrome does for about a
++// second after Esc let the mouse go): the click still reaches the game, and the next one asks again.
++function lockOnClick() {
++  lockAsked = false;
++  try { $('canvas').requestPointerLock()?.catch?.(() => {}); } catch {}
++}
++
+ document.addEventListener('pointerlockchange', () => {
+   const locked = document.pointerLockElement === $('canvas');
+   pointerLocked = locked;
+@@ -1886,12 +1895,14 @@
+     $('lock-btn').classList.toggle('active', locked);
+   }
+   if (locked) {
+-    toast('Mouse locked — move to screen edges to scroll (Esc to release)', 2400);
++    scheduleHudHide(600);
++    if (lockAsked || !lockHintShown) toast('Mouse locked — move to screen edges to scroll (Esc to release)', 2400);
++    lockHintShown = true;
+   }
+ });
+ 
+ document.addEventListener('pointerlockerror', () => {
+-  toast('Could not lock mouse pointer', 2000);
++  if (lockAsked) toast('Could not lock mouse pointer', 2000);
+ });
+ 
+ window.addEventListener('mousemove', (e) => {
+@@ -1915,10 +1926,19 @@
+ 
+ for (const evtName of ['mousedown', 'mouseup']) {
+   window.addEventListener(evtName, (e) => {
+-    if (!pointerLocked || document.pointerLockElement !== $('canvas') || !activeModule?._web_input_button) return;
++    if (!activeModule?._web_input_button) return;
++    const down = evtName === 'mousedown', canvas = $('canvas');
++    if (!pointerLocked || document.pointerLockElement !== canvas) {
++      // The click that takes the mouse goes to the game this way too, press and release: the release comes when the
++      // mouse is locked, and SDL, having seen only the press, would take the button as held and drop its next click.
++      if (down) {
++        if (e.target !== canvas || !canvas.requestPointerLock || !gameRunning || !$('setup').hidden || !$('help-overlay').hidden) return;
++        canvas.focus();
++        lockOnClick();
++      } else if (!lockedButtonsDown.has(e.button)) return;
++    }
+     e.stopImmediatePropagation();
+     if (e.button !== 0) e.preventDefault();
+-    const down = evtName === 'mousedown';
+     if (down) lockedButtonsDown.add(e.button);
+     else lockedButtonsDown.delete(e.button);
+     activeModule._web_input_button(e.button, down ? 1 : 0);

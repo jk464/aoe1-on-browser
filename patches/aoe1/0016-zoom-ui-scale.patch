@@ -1,0 +1,1252 @@
+aoe1: zoom on the map, and a scale for the interface (aoe1-on-browser, 2026-12-16).
+The game has neither: at 1920x1080 and up its bars, texts and dialogs are small, and the map has one size. While a game
+is played the picture is now put together from layers (src/linux/zoom.c has the how): the map at the zoom (50% to 300%;
+zoomed out it shows more of the map, at up to 3840x2160 of it), the bars, texts, dialogs and pointer at the interface's
+scale (Auto: 100% to 720 rows, 150% at 1080, 200% at 1440). Menus and other whole screens stay as they are.
+The page: mouse wheel, Alt+Plus, Alt+Minus, Alt+0 and the top bar's buttons zoom; "UI" in the top bar or Interface Size
+on the start page is the scale; both are remembered in the browser. It draws the layers with WebGL from 8-bit pixels and
+the palette; without WebGL all this is off (AOE1_LAYERS=0). Natively AOE1_ZOOM and AOE1_UI_SCALE. UPatch HD's exe only.
+pcrecomp 0018 (hooks in its screen.c for a picture from layers) is for upstream, applied by native.mk and web.mk.
+
+diff --git a/patches/pcrecomp/0018-win32hle-picture-from-layers.patch b/patches/pcrecomp/0018-win32hle-picture-from-layers.patch
+new file mode 100644
+index 0000000..3f5e58e
+--- /dev/null
++++ b/patches/pcrecomp/0018-win32hle-picture-from-layers.patch
+@@ -0,0 +1,182 @@
++--- a/runtime/win32hle/screen.c
+++++ b/runtime/win32hle/screen.c
++@@ -209,7 +209,34 @@
++     if (*gy >= h) *gy = h - 1;
++ }
++ 
+++int (*hle_screen_layers_hook)(hle_layers_t *l);
+++static volatile int g_layers_busy;                         /* the page has layers it hasn't drawn */
+++int hle_screen_layers_busy(void) { return __atomic_load_n(&g_layers_busy, __ATOMIC_ACQUIRE); }
+++void (*hle_screen_point_hook)(int *x, int *y);
+++int (*hle_screen_wheel_hook)(int notches);
++ #ifdef __EMSCRIPTEN__
+++/* The layers go to the page as 8-bit pixels, with the palette and the rectangles in one of two blocks: its WebGL looks
+++ * the colours up and scales (index.html's ra2Layers), at its display's next refresh, then clears g_layers_busy. The
+++ * frames meanwhile are left out: one the page can't keep up with would queue them without end. */
+++static void web_layers(const hle_layers_t *l, int dx, int dy, int dw, int dh, int cw, int ch) {
+++    static struct block { uint32_t head[16]; uint32_t pal[256]; float q[96][10]; } b[2];
+++    static int which;
+++    struct block *k = &b[which ^= 1];
+++    int n = l->nquads < 96 ? l->nquads : 96;
+++    uint32_t h[16] = { (uint32_t)l->out_w, (uint32_t)l->out_h, (uint32_t)n, (uint32_t)(l->zoom * 1000 + .5f), (uint32_t)(l->ui * 1000 + .5f),
+++                       (uint32_t)(uintptr_t)l->layer[0].px, (uint32_t)l->layer[0].w, (uint32_t)l->layer[0].h, l->layer[0].seq,
+++                       (uint32_t)(uintptr_t)l->layer[1].px, (uint32_t)l->layer[1].w, (uint32_t)l->layer[1].h, l->layer[1].seq,
+++                       (uint32_t)(l->zoom_min * 1000 + .5f), (uint32_t)(l->ui_max * 1000 + .5f), (uint32_t)(uintptr_t)&g_layers_busy };
+++    memcpy(k->head, h, sizeof h);
+++    if (l->pal) memcpy(k->pal, l->pal, sizeof k->pal);
+++    for (int i = 0; i < n; i++) {
+++        const hle_quad_t *q = &l->quads[i];
+++        float f[10] = { (float)q->layer, (float)q->key, q->sx, q->sy, q->sw, q->sh, q->dx, q->dy, q->dw, q->dh };
+++        memcpy(k->q[i], f, sizeof f);
+++    }
+++    __atomic_store_n(&g_layers_busy, 1, __ATOMIC_RELEASE);
+++    MAIN_THREAD_ASYNC_EM_ASM({ if (Module['ra2Layers']) Module['ra2Layers']($0, $1, $2, $3, $4, $5, $6); else Atomics.store(HEAP32, $7 >> 2, 0); }, k, dx, dy, dw, dh, cw, ch, &g_layers_busy);
+++}
++ static void web_present(const uint16_t *fb, int w, int h, int dx, int dy, int dw, int dh, int mode, int cw, int ch) {
++     MAIN_THREAD_ASYNC_EM_ASM({ if (Module['ra2Present']) Module['ra2Present']($0, $1, $2, $3, $4, $5, $6, $7, $8, $9); },
++                              fb, w, h, dx, dy, dw, dh, mode, cw, ch);
++@@ -283,6 +310,44 @@
++     g_hidden = hidden != 0;
++     if (!g_hidden) g_shown_seq = ~0u;
++ }
+++#ifndef __EMSCRIPTEN__
+++/* The layers through SDL's renderer, scaled to g_dst */
+++static void draw_layers(const hle_layers_t *l) {
+++    static SDL_Texture *tex[2];
+++    static int tw[2], th[2];
+++    static uint32_t *argb;
+++    static size_t argb_n;
+++    int key = -1;
+++    for (int i = 0; i < l->nquads; i++) if (l->quads[i].key >= 0) key = l->quads[i].key;
+++    for (int i = 0; i < 2; i++) {
+++        int w = l->layer[i].w, h = l->layer[i].h;
+++        if (!tex[i] || tw[i] != w || th[i] != h) {
+++            if (tex[i]) SDL_DestroyTexture(tex[i]);
+++            tex[i] = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
+++            tw[i] = w, th[i] = h;
+++            if (!tex[i]) return;
+++            SDL_SetTextureScaleMode(tex[i], g_mode == 3 ? SDL_ScaleModeNearest : SDL_ScaleModeLinear);
+++        }
+++        if (argb_n < (size_t)w * h) { free(argb); argb_n = (size_t)w * h; argb = (uint32_t *)malloc(argb_n * 4); }
+++        if (!argb) { argb_n = 0; return; }
+++        for (size_t k = 0; k < (size_t)w * h; k++) {
+++            uint32_t c = l->layer[i].px[k], e = l->pal ? l->pal[c] : 0;
+++            argb[k] = i && (int)c == key ? 0 : 0xFF000000u | (e & 0xFF) << 16 | (e & 0xFF00) | (e >> 16 & 0xFF);
+++        }
+++        SDL_UpdateTexture(tex[i], NULL, argb, w * 4);
+++    }
+++    float kx = (float)g_dst.w / l->out_w, ky = (float)g_dst.h / l->out_h;
+++    SDL_RenderSetClipRect(g_ren, &g_dst);
+++    for (int i = 0; i < l->nquads; i++) {
+++        const hle_quad_t *q = &l->quads[i];
+++        SDL_Rect s = { (int)q->sx, (int)q->sy, (int)ceilf(q->sx + q->sw) - (int)q->sx, (int)ceilf(q->sy + q->sh) - (int)q->sy };
+++        SDL_FRect d = { g_dst.x + q->dx * kx, g_dst.y + q->dy * ky, q->dw * kx * s.w / q->sw, q->dh * ky * s.h / q->sh };
+++        SDL_SetTextureBlendMode(tex[q->layer], q->key >= 0 ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
+++        SDL_RenderCopyF(g_ren, tex[q->layer], &s, &d);
+++    }
+++    SDL_RenderSetClipRect(g_ren, NULL);
+++}
+++#endif
++ /* flip: the game flipped, and this frame is shown, paced (pace). */
++ static void present(int flip) {
++     const uint8_t *px;
++@@ -294,8 +359,12 @@
++     uint32_t now = hle_ticks_ms();
++     g_src_w = w, g_src_h = h;
++     int rgb = (bpp == 8 || bpp == 16) && hle_screen_rgb_hook && hle_screen_rgb_hook(NULL, w, h);
++-    if (!flip && seq == g_shown_seq && now - g_last_present < 250 && !rgb) return;
+++    if (!flip && seq == g_shown_seq && now - g_last_present < 250 && !rgb && !hle_screen_point_hook) return;
++     if (!flip && now - g_last_present < 15) return;
+++    if (hle_screen_layers_busy()) return;
+++    hle_layers_t lay = { .pal = pal };
+++    int layered = bpp == 8 && g_ren && hle_screen_layers_hook && hle_screen_layers_hook(&lay);
+++    if (layered) w = g_src_w = lay.out_w, h = g_src_h = lay.out_h;
++     g_shown_seq = seq, g_last_present = now;
++     if (hle_screen_frame_hook) hle_screen_frame_hook(px, w, h, pitch, bpp);
++     if (!g_ren) return;
++@@ -330,6 +399,11 @@
++         g_dst.x = (ww - g_dst.w) / 2, g_dst.y = (wh - g_dst.h) / 2;
++         if (g_menu_depth) {                              /* SDL's picture and menu: the page's canvas steps aside */
++             web_menu(1);
+++        } else if (layered) {
+++            web_menu(0);
+++            g_web_presented_once = 1;
+++            web_layers(&lay, g_dst.x, g_dst.y, g_dst.w, g_dst.h, ww, wh);
+++            return;
++         } else {
++             static uint16_t *fb[2];
++             static size_t fbn;
++@@ -384,6 +458,21 @@
++         }
++     }
++ #endif
+++#ifndef __EMSCRIPTEN__
+++    if (layered) {
+++        int ww, wh;
+++        SDL_GetRendererOutputSize(g_ren, &ww, &wh);
+++        if ((long long)ww * h > (long long)wh * w) g_dst.h = wh, g_dst.w = (int)((long long)wh * w / h);
+++        else g_dst.w = ww, g_dst.h = (int)((long long)ww * h / w);
+++        g_dst.x = (ww - g_dst.w) / 2, g_dst.y = (wh - g_dst.h) / 2;
+++        SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255);
+++        SDL_RenderClear(g_ren);
+++        draw_layers(&lay);
+++        if (g_menu_depth) menu_draw();
+++        SDL_RenderPresent(g_ren);
+++        return;
+++    }
+++#endif
++     int hd = 0, ov = 0, ovx = 0, ovy = 0, ovw = 0, ovh = 0;
++     if (bpp == 16 && hle_screen_overlay_hook) {        /* 1x base scaled on the GPU + an Nx overlay */
++         if (g_ov_n < (size_t)w * h * 9) {              /* sized for the largest scale (3x) */
++@@ -957,6 +1046,7 @@
++             }
++             int gx, gy;
++             to_game(e.motion.x, e.motion.y, &gx, &gy);
+++            if (hle_screen_point_hook) hle_screen_point_hook(&gx, &gy);
++             hle_input_mouse(WM_MOUSEMOVE, gx, gy);
++             break;
++         }
++@@ -968,7 +1058,10 @@
++             if (g_regrab_up && e.type == SDL_MOUSEBUTTONUP) { g_regrab_up = 0; break; }
++             int gx, gy, down = e.type == SDL_MOUSEBUTTONDOWN;
++             if (g_rel) hle_input_position(&gx, &gy);       /* where the movement has put the cursor */
++-            else to_game(e.button.x, e.button.y, &gx, &gy);
+++            else {
+++                to_game(e.button.x, e.button.y, &gx, &gy);
+++                if (hle_screen_point_hook) hle_screen_point_hook(&gx, &gy);
+++            }
++             uint32_t m = e.button.button == SDL_BUTTON_RIGHT ? (down ? WM_RBUTTONDOWN : WM_RBUTTONUP)
++                        : e.button.button == SDL_BUTTON_MIDDLE ? (down ? WM_MBUTTONDOWN : WM_MBUTTONUP)
++                        : (down ? WM_LBUTTONDOWN : WM_LBUTTONUP);
++@@ -977,6 +1070,7 @@
++         }
++         case SDL_MOUSEWHEEL: {                           /* a notch is 120, as Windows counts it */
++             int y = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+++            if (y && hle_screen_wheel_hook && hle_screen_wheel_hook(y)) break;
++             if (y) hle_input_wheel(y * 120);
++             break;
++         }
++--- a/runtime/win32hle/win32hle.h
+++++ b/runtime/win32hle/win32hle.h
++@@ -377,6 +377,21 @@
++  * over that. While it has something, frames are shown at the pump's pace even
++  * when the game's own picture did not change. */
++ extern int (*hle_screen_rgb_hook)(uint32_t *px, int w, int h);
+++/* The picture put together from layers instead of the game's frame (a host that zooms the game's map and scales its
+++ * interface by themselves): two images of 8-bit pixels in the game's palette, and rectangles of them (sx..sh) to draw
+++ * in order at dx..dh of a picture of out_w x out_h, scaled; key >= 0: that index is see-through. Returns 0 for the
+++ * frame itself. A browser's page reads the pixels later: while hle_screen_layers_busy(), the layers last given must
+++ * stay as they are (and the hook isn't called). pal comes set. While there are layers, the mouse's place and buttons go
+++ * through hle_screen_point_hook (the picture's coordinates in, the game's out). */
+++typedef struct { int layer, key; float sx, sy, sw, sh, dx, dy, dw, dh; } hle_quad_t;
+++typedef struct { int out_w, out_h; const uint32_t *pal;
+++                 struct { const uint8_t *px; int w, h; unsigned seq; } layer[2];
+++                 const hle_quad_t *quads; int nquads;
+++                 float zoom, ui, zoom_min, ui_max; /* for a page's controls */ } hle_layers_t;
+++extern int (*hle_screen_layers_hook)(hle_layers_t *l);
+++int hle_screen_layers_busy(void);
+++extern void (*hle_screen_point_hook)(int *x, int *y);
+++extern int (*hle_screen_wheel_hook)(int notches);    /* nonzero: the host took the wheel */
++ /* Preferred over compose_hook when set: the presenter scales the 1x frame and
++  * blends this 2w x 2h ARGB8888 overlay (units' 2x pixels, transparent
++  * elsewhere) over it, so the CPU does not upscale the whole frame. *dx..*dh
+diff --git a/src/linux/edit_overlay.c b/src/linux/edit_overlay.c
+index 454e681..4141729 100644
+--- a/src/linux/edit_overlay.c
++++ b/src/linux/edit_overlay.c
+@@ -43,9 +43,11 @@ static uint8_t nearest(const uint32_t *pal, int r, int g, int b) {
+     return (uint8_t)best;
+ }
+ 
+-static void draw_edit(uint8_t *px, int sw, int sh, int pitch, const uint32_t *pal, uint32_t hwnd) {
++/* ox, oy: what px[0] is on the screen (0, 0: px is the whole of it) */
++static void draw_edit(uint8_t *px, int ox, int oy, int sw, int sh, int pitch, const uint32_t *pal, uint32_t hwnd) {
+     int l, t, r, b;
+     if (!hle_window_screen_rect(hwnd, &l, &t, &r, &b) || r - l < 4 || b - t < 4) return;
++    l -= ox, r -= ox, t -= oy, b -= oy;
+     char text[512];
+     const char *src = hle_window_text(hwnd);
+     size_t n = strlen(src);
+@@ -77,10 +79,19 @@ static void draw_edit(uint8_t *px, int sw, int sh, int pitch, const uint32_t *pa
+         text[caret] = save;
+         int cx = x0 + cw;
+         for (int y = y0; y < y0 + h && y < b && y < sh; y++)
+-            if (cx >= l && cx < r && cx < sw && y >= 0) px[(size_t)y * pitch + cx] = ink;
++            if (cx >= l && cx < r && cx < sw && cx >= 0 && y >= 0) px[(size_t)y * pitch + cx] = ink;
+     }
+ }
+ 
++/* The fields over a part of the screen, x, y, w, h, copied to px: zoom.c's dialogs (patches/aoe1/0016) */
++void edit_overlay_draw(uint8_t *px, int x, int y, int w, int h, int pitch, const uint32_t *pal) {
++    uint32_t hw[256];
++    if (!g_font || !pal) return;
++    int n = hle_windows(hw, 256);
++    for (int i = 0; i < n; i++)
++        if (hle_window_is_edit(hw[i]) && hle_window_visible(hw[i])) draw_edit(px, x, y, w, h, pitch, pal, hw[i]);
++}
++
+ static void overlay(void) {
+     const uint8_t *cpx; int w, h, pitch, bpp; const uint32_t *pal = NULL;
+     if (g_busy || !g_font || !hle_dd_frame(&cpx, &w, &h, &pitch, &bpp, &pal, NULL) || bpp != 8 || !pal) return;
+@@ -89,7 +100,7 @@ static void overlay(void) {
+     int n = hle_windows(hw, 256);
+     for (int i = 0; i < n; i++)
+         if (hle_window_is_edit(hw[i]) && hle_window_visible(hw[i]))
+-            draw_edit((uint8_t *)cpx, w, h, pitch, pal, hw[i]);
++            draw_edit((uint8_t *)cpx, 0, 0, w, h, pitch, pal, hw[i]);
+     g_busy = 0;
+ }
+ 
+diff --git a/src/linux/main.c b/src/linux/main.c
+index 96e5951..d97e58f 100644
+--- a/src/linux/main.c
++++ b/src/linux/main.c
+@@ -34,6 +34,7 @@ void ddraw_debug_register(void);   /* ddraw_debug.c: AOE2_TRACE_BLT / AOE2_DUMP_
+ void upatch_register(void);        /* upatch.c: UPatch HD's up.dll (aoe1-on-browser patches/aoe1/0011) */
+ int  upatch_seed_registry(const char *root, char *image, size_t n);
+ void autosave_install(const char *root);   /* autosave.c: a save every few minutes (patches/aoe1/0015) */
++void zoom_install(void);
+ void widescreen_init(void);        /* widescreen.c: AOE2_RESOLUTION=WxH custom mode */
+ int  widescreen_base_width(void);
+ 
+@@ -144,6 +145,7 @@ int main(int argc, char **argv) {
+     edit_overlay_install();         /* EDIT controls over the picture (chains screen.c's hook) */
+     dplay_net_install();            /* DirectPlay's messages, taken at each pump (chains the poll hook) */
+     autosave_install(root);         /* last but the mouse: chains the poll hook too */
++    zoom_install();
+ #ifdef __EMSCRIPTEN__
+     web_input_install();            /* Pointer Lock relative mouse bridge on the game thread */
+ #endif
+diff --git a/src/linux/widescreen.c b/src/linux/widescreen.c
+index 0470e08..30c0bd9 100644
+--- a/src/linux/widescreen.c
++++ b/src/linux/widescreen.c
+@@ -3,11 +3,12 @@
+  *
+  * Upstream's runtime widescreen adaptation (AOE2_RESOLUTION=WxH) hooks five layout functions of the 1.0 exe by address
+  * (0x463F80, 0x424A00, 0x424A40, 0x4E2840, 0x4E7E10) and calls 0x4A7950. In the 1.0c-based UserPatch exe those addresses
+- * are mid-function, so nothing is hooked here (widescreen_hooks.h) and AOE2_RESOLUTION is ignored. UserPatch has its
++ * are mid-function, so none is hooked here (widescreen_hooks.h) and AOE2_RESOLUTION is ignored. UserPatch has its
+  * own widescreen interface, which follows the resolution the game is set to.
+  */
+ #include <stdint.h>
+ 
+ void widescreen_init(void) {}
+ int widescreen_base_width(void) { return 0; }      /* no custom mode: main.c keeps the game's own resolution */
+-int recomp_enter_hook(uint32_t va) { (void)va; return 0; }
++int zoom_new_screen(void);                         /* zoom.c: the one function hooked */
++int recomp_enter_hook(uint32_t va) { (void)va; return zoom_new_screen(); }
+diff --git a/src/linux/widescreen_hooks.h b/src/linux/widescreen_hooks.h
+index 5e8e5fe..1ac3627 100644
+--- a/src/linux/widescreen_hooks.h
++++ b/src/linux/widescreen_hooks.h
+@@ -2,7 +2,7 @@
+ #define AOE2_WIDESCREEN_HOOKS_H
+ 
+ /* Filter checked at compile time inside RECOMP_ENTER(va). Upstream lists five 1.0 layout/mode functions here; on the
+- * UserPatch 1.5 exe none are hooked (widescreen.c). */
+-#define RECOMP_ENTER_HOOK(va) 0
++ * UserPatch 1.5 exe none are hooked; 0x468150, the constructor of the game's whole screens, is zoom.c's. */
++#define RECOMP_ENTER_HOOK(va) ((va) == 0x00468150u)
+ 
+ #endif
+diff --git a/src/linux/zoom.c b/src/linux/zoom.c
+new file mode 100644
+index 0000000..613d594
+--- /dev/null
++++ b/src/linux/zoom.c
+@@ -0,0 +1,564 @@
++/*
++ * zoom.c: zoom on the map, and a scale for the interface (aoe1-on-browser patches/aoe1/0016). The game has neither.
++ *
++ * While a game is played the picture is put together here from layers instead of being the game's frame:
++ *   the map        drawn by the game at 1:1, as always, into a view of (picture / zoom) pixels, shown at the zoom.
++ *                  Zooming resizes the game's own view panel, so zooming out shows more of the map, and the
++ *                  minimap's rectangle, scrolling and clicks follow by themselves
++ *   the interface  the top and bottom bars, cut into their left, middle and right parts and closed up, at the
++ *                  interface scale
++ *   the texts over the map (chat, hints, score, "Paused"), dialogs and the mouse pointer, at the interface scale
++ * The presenter (pcrecomp's screen.c, hle_screen_layers_hook) draws them; the mouse is mapped back through the same
++ * places (hle_screen_point_hook), so the game's own hit tests work.
++ *
++ * How: the layout of UPatch HD's game screen is one function (0x47F000) of constants the recompiled code reads from
++ * the image (patches/aoe1/0012). A view bigger than the screen needs a bigger screen: the game changes its screen size
++ * in play (Game Settings > Screen Size, 0x41BE20), so the first zoom below 100% asks it for one of up to MAX_PIXELS,
++ * with the width, height and the bars' rows in those constants moved; the bars keep their columns. Menus and the
++ * screens over the game keep the size they had (zoom_new_screen). The map is copied when the view has drawn (its vtable's draw), before anything is drawn over it; the
++ * texts over the map are its child panels, and each draws onto a colour of its own, is lifted off and put back.
++ *
++ * AOE1_ZOOM (1), AOE1_UI_SCALE (0: by the size of the picture), AOE1_LAYERS=0 turns all this off.
++ * The addresses are UPatch HD's EMPIRESX.EXE's (all its builds). With another exe it stays off (known_exe).
++ */
++#include <math.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "win32hle.h"
++#include "ddraw_int.h"
++
++#define GAME_PTR      0x00580E38u
++#define GAME_AREA     0x4Cu           /* the back buffer's TDrawArea; + 0x3C its surface */
++#define GAME_MODE     0x1B0u          /* 4: a game is being played */
++#define GAME_POINTER  0x1C0u          /* the mouse pointer */
++#define PANEL_NOW     (0x005830E8u + 0xCu)
++#define PANEL_MODAL   (0x005830E8u + 0x8u)    /* the dialog that has the input, or 0 */
++#define P_X           0x0Cu           /* a panel: x, y, w, h, name, its draw area, the clip rectangle (inclusive) */
++#define P_Y           0x10u
++#define P_W           0x14u
++#define P_H           0x18u
++#define P_NAME        0x1Cu
++#define P_CLIP        0x24u
++#define P_PARENT      0x40u
++#define P_CHILDREN    0x58u           /* a list, bottom to top: { panel, previous, next } */
++#define P_ACTIVE      0x6Cu
++#define P_VISIBLE     0x70u
++#define V_DRAW        0x30u
++#define V_SET_FIXED   0x1Cu           /* (x, y, w, h) */
++#define V_HANDLE_SIZE 0x50u           /* (w, h) of the screen: take the place it is tied to */
++#define SCREEN_VT     0x0054679Cu     /* the game screen's and its map view's vtables */
++#define VIEW_VT       0x00546688u
++#define SCREEN_VIEW   0x4B8u
++#define SET_SCREEN    0x0041BE20u     /* game->set_screen_size(w, h) */
++#define AREA_SURFACE  0x3Cu
++
++#define BAR_BOTTOM    126             /* the bottom bar's rows, and how the bars are cut */
++#define TOP_LEFT      270             /* resources | the age | the buttons */
++#define TOP_RIGHT     252
++#define BOT_LEFT      465             /* the unit and its commands */
++#define BOT_RIGHT     240             /* the minimap */
++#define MAX_PIXELS    (3840 * 2160)
++#define ZOOM_MAX      3.0f
++#define ZOOM_MIN      0.5f
++#define KEY           254             /* the see-through colour of the texts' and the pointer's layers */
++
++static const uint32_t W_AT[] = {      /* the screen's width in the code... */
++    0x4166F6, 0x417DE3, 0x41836E, 0x430799, 0x430802, 0x4311CE, 0x436DAB, 0x436E60, 0x436F1A, 0x436FC3, 0x437027,
++    0x462A1D, 0x47F0B8, 0x481C91, 0x4841D6, 0x484309 };
++static const uint32_t H_AT[] = {      /* ...its height, and rows counted from its bottom */
++    0x416758, 0x417DF0, 0x41839D, 0x4311D3, 0x436E69, 0x436F23, 0x47F0C5, 0x481C9A, 0x4841DF, 0x484312,
++    0x47F15C, 0x47F1BA, 0x47F1C6, 0x47F267, 0x47F28E, 0x484208, 0x48433B };
++static const uint32_t VIEW_W_AT[] = { 0x47F10F, 0x47F126, 0x47F141 };   /* the view's width (and the strip's over it) */
++#define VIEW_H_AT     0x47F13Cu       /* its height, and with the strip */
++#define VIEW_H2_AT    0x47F121u
++#define N(a) (sizeof (a) / sizeof *(a))
++
++static int imm16(uint32_t va) { return MEM8(va) | MEM8(va + 1) << 8; }
++static void set_imm16(uint32_t va, int v) { MEM8(va) = (uint8_t)v, MEM8(va + 1) = (uint8_t)(v >> 8); }
++
++static void (*g_prev_poll)(void);
++static int g_on = -1;                 /* -1: not looked yet */
++static int g_mw, g_mh;                /* the build's screen size: the picture's */
++static int g_w, g_h;                  /* the size in the constants now */
++static volatile float g_zoom = 1, g_ui = 0;    /* asked for; g_ui 0: automatic */
++static float g_z = 1, g_s = 1;        /* in use */
++static uint32_t g_screen, g_view;     /* the game screen and its map view, while there are */
++static int g_live;                    /* the layers are the picture */
++static uint32_t g_draw_view;          /* the view's own draw */
++
++/* ---- the layers' pixels: [0] the map, [1] everything else; two of each: the page
++ * reads the one it was given (out) later ---- */
++static struct { uint8_t *px[2]; size_t cap[2]; int cur, out, w, h; unsigned seq; } g_l[2];
++static uint8_t *layer(int i, int w, int h) {                    /* the next buffer of layer i, at that size */
++    int c = (hle_screen_layers_busy() ? g_l[i].out : g_l[i].cur) ^ 1;
++    size_t n = (size_t)w * h;
++    if (g_l[i].cap[c] < n) {
++        free(g_l[i].px[c]);
++        g_l[i].px[c] = malloc(n), g_l[i].cap[c] = g_l[i].px[c] ? n : 0;
++    }
++    if (g_l[i].px[c]) g_l[i].cur = c, g_l[i].w = w, g_l[i].h = h, g_l[i].seq++;
++    return g_l[i].px[c];
++}
++
++/* ---- the texts over the map ---- */
++#define MAX_TEXT 64
++static struct { uint32_t panel; int x, y, w, h, side, low; uint8_t *px; size_t cap; } g_text[MAX_TEXT];   /* side -1 0 1, low 0 1 2 */
++static struct { uint32_t vt, draw; } g_vt[16];
++static int g_nvt;
++static uint32_t g_shim_text;
++
++static surf_t *back(void) {
++    uint32_t game = MEM32(GAME_PTR), area = game ? MEM32(game + GAME_AREA) : 0;
++    surf_t *s = area ? hle_dd_surf(MEM32(area + AREA_SURFACE)) : NULL;
++    return s && s->bpp == 8 && s->px ? s : NULL;
++}
++
++static void call_draw(uint32_t fn, uint32_t self) { g_ecx = self; hle_call_guest(fn, 0, NULL); }
++
++static void text_draw(void) {
++    uint32_t p = g_ecx, vt = MEM32(p), orig = 0;
++    for (int i = 0; i < g_nvt; i++) if (g_vt[i].vt == vt) orig = g_vt[i].draw;
++    surf_t *s = g_live && MEM32(p + P_PARENT) == g_view ? back() : NULL;
++    int k = -1;
++    for (int i = 0; s && i < MAX_TEXT; i++) {
++        if (g_text[i].panel == p) { k = i; break; }
++        if (!g_text[i].panel && k < 0) k = i;
++    }
++    int l = (int)MEM32(p + P_CLIP), t = (int)MEM32(p + P_CLIP + 4), r = (int)MEM32(p + P_CLIP + 8) + 1, b = (int)MEM32(p + P_CLIP + 12) + 1;
++    if (s && r > s->w) r = s->w;
++    if (s && b > s->h) b = s->h;
++    static uint8_t *keep;
++    static size_t keep_n;
++    size_t n = r > l && b > t ? (size_t)(r - l) * (b - t) : 0;
++    if (s && n > keep_n) free(keep), keep = malloc(n), keep_n = keep ? n : 0;
++    if (!s || k < 0 || l < 0 || t < 0 || !n || keep_n < n) { call_draw(orig, p); RETV(0); }
++    for (int y = t; y < b; y++) {
++        uint8_t *row = s->px + (size_t)y * s->pitch + l;
++        memcpy(keep + (size_t)(y - t) * (r - l), row, r - l);
++        memset(row, KEY, r - l);
++    }
++    call_draw(orig, p);
++    if (!(s = back())) RETV(0);
++    int x0 = r, y0 = b, x1 = l, y1 = t;                          /* the ink */
++    for (int y = t; y < b; y++) {
++        const uint8_t *row = s->px + (size_t)y * s->pitch;
++        for (int x = l; x < r; x++) if (row[x] != KEY) {
++            if (x < x0) x0 = x;
++            if (x >= x1) x1 = x + 1;
++            if (y < y0) y0 = y;
++            y1 = y + 1;
++        }
++    }
++    g_text[k].panel = p, g_text[k].w = g_text[k].h = 0;
++    if (x1 > x0 && y1 > y0) {
++        int w = x1 - x0, h = y1 - y0, vx = (int)MEM32(g_view + P_X), vy = (int)MEM32(g_view + P_Y);
++        int vw = (int)MEM32(g_view + P_W), vh = (int)MEM32(g_view + P_H), px = (int)MEM32(p + P_X) - vx;
++        int py = (int)MEM32(p + P_Y) - vy, pw = (int)MEM32(p + P_W), ph = (int)MEM32(p + P_H);
++        if (g_text[k].cap < (size_t)w * h) {
++            free(g_text[k].px);
++            g_text[k].px = malloc((size_t)w * h), g_text[k].cap = g_text[k].px ? (size_t)w * h : 0;
++        }
++        if (g_text[k].px) {
++            for (int y = 0; y < h; y++) memcpy(g_text[k].px + (size_t)y * w, s->px + (size_t)(y0 + y) * s->pitch + x0, w);
++            /* which edges of the map it keeps its distance from */
++            g_text[k].side = px <= 16 ? -1 : px + pw >= vw - 16 ? 1 : 0;
++            g_text[k].low = abs(2 * py + ph - vh) < vh / 6 ? 1 : 2 * py + ph > vh ? 2 : 0;
++            g_text[k].w = w, g_text[k].h = h;
++            g_text[k].x = g_text[k].side < 0 ? x0 - vx : g_text[k].side > 0 ? x0 - vx - vw : x0 - vx - vw / 2;
++            g_text[k].y = g_text[k].low == 0 ? y0 - vy : g_text[k].low == 2 ? y0 - vy - vh : y0 - vy - vh / 2;
++        }
++    }
++    for (int y = t; y < b; y++) memcpy(s->px + (size_t)y * s->pitch + l, keep + (size_t)(y - t) * (r - l), r - l);
++    RETV(0);
++}
++
++static void forget_texts(void) { for (int i = 0; i < MAX_TEXT; i++) g_text[i].panel = 0; }
++
++/* The map, when the game has drawn it and nothing else yet */
++static void view_draw(void) {
++    uint32_t v = g_ecx;
++    call_draw(g_draw_view, v);
++    surf_t *s = v == g_view && g_live ? back() : NULL;
++    if (s) {
++        int x = (int)MEM32(v + P_X), y = (int)MEM32(v + P_Y), w = (int)MEM32(v + P_W), h = (int)MEM32(v + P_H);
++        uint8_t *d = x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= s->w && y + h <= s->h ? layer(0, w, h) : NULL;
++        for (int i = 0; d && i < h; i++) memcpy(d + (size_t)i * w, s->px + (size_t)(y + i) * s->pitch + x, w);
++    }
++    RETV(0);
++}
++
++static const win32hle_shim shims[] = { { "aoe1!view_draw", view_draw }, { "aoe1!text_draw", text_draw }, { NULL, NULL } };
++
++static void hook_child(uint32_t vt) {                           /* that class' draw goes through text_draw */
++    for (int i = 0; i < g_nvt; i++) if (g_vt[i].vt == vt) return;
++    if (g_nvt == (int)N(g_vt) || vt == VIEW_VT) return;
++    g_vt[g_nvt].vt = vt, g_vt[g_nvt].draw = MEM32(vt + V_DRAW);
++    MEM32(vt + V_DRAW) = g_shim_text;
++    g_nvt++;
++}
++
++/* ---- sizes ---- */
++static float ui_auto(void) {                                    /* 1 to 720 rows, 1.5 at 1080, 2 at 1440 */
++    float s = floorf((float)g_mh / 720 * 4) / 4;
++    return s < 1 ? 1 : s;
++}
++static float ui_max(void) { return floorf((float)g_mw / (BOT_LEFT + BOT_RIGHT) * 20) / 20; }
++static float grow(void) {                                       /* how much bigger a screen may be */
++    float k = sqrtf((float)MAX_PIXELS / ((float)g_mw * g_mh));
++    return k > 1 / ZOOM_MIN ? 1 / ZOOM_MIN : k < 1 ? 1 : k;
++}
++static void clamp_wants(float *z, float *s) {
++    float lo = 1 / grow(), hi = ui_max();
++    *z = g_zoom, *s = g_ui > 0 ? g_ui : ui_auto();
++    if (!(*z >= lo)) *z = lo;
++    if (*z > ZOOM_MAX) *z = ZOOM_MAX;
++    if (!(*s >= 1)) *s = 1;
++    if (*s > hi) *s = hi;
++}
++
++static void view_consts(int vw, int vh, int strip) {            /* what the game's layout will give the view */
++    for (size_t i = 0; i < N(VIEW_W_AT); i++) set_imm16(VIEW_W_AT[i], vw);
++    set_imm16(VIEW_H_AT, vh + strip), set_imm16(VIEW_H2_AT, vh + strip - 30);
++}
++
++/* The score's lines each hang on the one below, and the game goes over a panel's children twice when it changes size:
++ * with more than two or three players lines stay where they were. Nor does a line hang on a hidden one: sized while the
++ * score is off, they are all in one place when F4 shows it. Go over them until all are in place, also when one shows. */
++static void settle_children(void) {
++    uint32_t a[2] = { (uint32_t)g_w, (uint32_t)g_h }, ecx = g_ecx;
++    for (int pass = 0, moved = 1; moved && pass < 10; pass++) {
++        moved = 0;
++        for (uint32_t k = MEM32(g_view + P_CHILDREN), i = 0; k && i < 200; i++, k = MEM32(k + 8)) {
++            uint32_t p = MEM32(k);
++            if (!p) continue;
++            uint32_t x = MEM32(p + P_X), y = MEM32(p + P_Y);
++            g_ecx = p;
++            hle_call_guest(MEM32(MEM32(p) + V_HANDLE_SIZE), 2, a);
++            moved |= MEM32(p + P_X) != x || MEM32(p + P_Y) != y;
++        }
++    }
++    g_ecx = ecx;
++}
++
++static void set_mode(uint32_t game, int w, int h) {
++    for (size_t i = 0; i < N(W_AT); i++) set_imm16(W_AT[i], imm16(W_AT[i]) + w - g_w);
++    for (size_t i = 0; i < N(H_AT); i++) set_imm16(H_AT[i], imm16(H_AT[i]) + h - g_h);
++    g_w = w, g_h = h;
++    if (!game) return;                                           /* the constants only */
++    uint32_t a[2] = { (uint32_t)w, (uint32_t)h }, ecx = g_ecx;
++    g_ecx = game;
++    hle_call_guest(SET_SCREEN, 2, a);
++    g_ecx = ecx;
++    fprintf(stderr, "[zoom] screen %dx%d\n", w, h);
++}
++
++static int known_exe(void) {
++    static const struct { uint32_t va; uint8_t b[8]; } k[] = {
++        { 0x41BE20, { 0x83, 0xEC, 0x20, 0x53, 0x55, 0x56, 0x8B, 0xF1 } },
++        { 0x47F000, { 0x8B, 0x44, 0x24, 0x08, 0x83, 0xEC, 0x20, 0x56 } },
++        { 0x51A210, { 0x53, 0x55, 0x56, 0x57, 0x8B, 0x3D, 0xBC, 0x23 } } };
++    for (size_t i = 0; i < N(k); i++) if (memcmp((void *)ADDR(k[i].va), k[i].b, 8)) return 0;
++    if (MEM32(VIEW_VT + V_DRAW) != 0x51A210u) return 0;
++    g_mw = g_w = imm16(W_AT[0]), g_mh = g_h = imm16(H_AT[0]);   /* every place must hold what all builds have there */
++    for (size_t i = 0; i < N(W_AT); i++) if (imm16(W_AT[i]) != g_mw) return 0;
++    for (size_t i = 0; i < 10; i++) if (imm16(H_AT[i]) != g_mh) return 0;
++    return imm16(VIEW_H_AT) == g_mh - 146 && imm16(VIEW_H2_AT) == g_mh - 176 && g_mw >= BOT_LEFT + BOT_RIGHT;
++}
++
++/* A whole screen over the game's (the achievements, loading, saving...) is about to be made (0x468150, the constructor
++ * they share; widescreen_hooks.h): it lays itself out, with art of fixed sizes, for the screen's size. Back to the own. */
++int zoom_new_screen(void) {
++    uint32_t game = MEM32(GAME_PTR);
++    if (g_on != 1 || g_w == g_mw || !game || !strcmp((const char *)ADDR(MEM32(g_esp + 4)), "Game Screen")) return 0;
++    uint32_t r[8] = { g_eax, g_ecx, g_edx, g_ebx, g_esp, g_ebp, g_esi, g_edi };
++    g_live = 0;
++    view_consts(g_mw, g_mh - 146, 0);
++    surf_t *s = back();                                          /* not when it is at 640x480 or 800x600 */
++    set_mode(s && s->w == g_w ? game : 0, g_mw, g_mh);
++    g_eax = r[0], g_ecx = r[1], g_edx = r[2], g_ebx = r[3], g_esp = r[4], g_ebp = r[5], g_esi = r[6], g_edi = r[7];
++    return 0;
++}
++
++static int named(uint32_t p, const char *s) {
++    uint32_t n = p ? MEM32(p + P_NAME) : 0;
++    return n && !strcmp((const char *)ADDR(n), s);
++}
++
++/* ---- the mouse: the picture's coordinates to the game's ---- */
++static int g_ox, g_oy, g_part;        /* where it is in the picture; what it is on (held while a button is) */
++enum { MAP, TOP, BOTTOM, DIALOG };
++static int top_rows(void) { return (int)MEM32(g_view + P_Y); }
++/* The dialogs over the map (the menu, the settings, a question, the chat's): the screen's own children there besides
++ * the view. Bottom to top in d; returns how many. */
++#define MAX_DIALOG 6
++static int dialogs(uint32_t *d) {
++    int n = 0, top = top_rows();
++    for (uint32_t k = MEM32(g_screen + P_CHILDREN), i = 0; k && i < 200 && n < MAX_DIALOG; i++, k = MEM32(k + 8)) {
++        uint32_t p = MEM32(k);
++        if (!p || p == g_view || !MEM32(p + P_ACTIVE) || !MEM32(p + P_VISIBLE)) continue;
++        int x = (int)MEM32(p + P_X), y = (int)MEM32(p + P_Y), w = (int)MEM32(p + P_W), h = (int)MEM32(p + P_H);
++        if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > g_w || y + h > g_h || y + h <= top || y >= g_h - BAR_BOTTOM) continue;
++        d[n++] = p;
++    }
++    return n;
++}
++static uint32_t modal(void) {
++    uint32_t p = MEM32(PANEL_MODAL);
++    return p && p != g_screen && MEM32(p + P_PARENT) == g_screen ? p : 0;
++}
++static void dialog_at(uint32_t d, float *s, float *x, float *y) {    /* its scale and place: the middle, made to fit */
++    int w = (int)MEM32(d + P_W), h = (int)MEM32(d + P_H);
++    *s = g_s;
++    if (w * *s > g_mw) *s = (float)g_mw / w;
++    if (h * *s > g_mh) *s = (float)g_mh / h;
++    /* where the game put it, as far from the middle as there */
++    float cx = (float)(int)MEM32(d + P_X) + w / 2.f - g_w / 2.f, cy = (float)(int)MEM32(d + P_Y) + h / 2.f - g_h / 2.f;
++    *x = g_mw / 2.f + cx * *s - w * *s / 2, *y = g_mh / 2.f + cy * *s - h * *s / 2;
++    if (*x + w * *s > g_mw) *x = g_mw - w * *s;
++    if (*y + h * *s > g_mh) *y = g_mh - h * *s;
++    if (*x < 0) *x = 0;
++    if (*y < 0) *y = 0;
++}
++
++static void to_game(int ox, int oy, int *gx, int *gy) {
++    float s = g_s, n = g_mw / s;                                  /* the bars' width in their own pixels */
++    static uint32_t on;                                           /* the dialog under the mouse */
++    uint32_t m = modal(), d[MAX_DIALOG];
++    int top = top_rows();
++    float x = ox + .5f, y = oy + .5f;
++    if (!((hle_input_vk(1) | hle_input_vk(2)) & 0x80)) {
++        g_part = oy < top * s ? TOP : oy >= g_mh - BAR_BOTTOM * s ? BOTTOM : MAP;
++        for (int i = m ? 0 : dialogs(d); i-- > 0;) {
++            float ds, dx, dy;
++            dialog_at(d[i], &ds, &dx, &dy);
++            if (x >= dx && y >= dy && x < dx + (int)MEM32(d[i] + P_W) * ds && y < dy + (int)MEM32(d[i] + P_H) * ds) { on = d[i], g_part = DIALOG; break; }
++        }
++    } else if (g_part == DIALOG && !m && MEM32(on + P_PARENT) != g_screen) {
++        g_part = MAP;                                             /* it closed under a held button */
++    }
++    if (m) g_part = DIALOG, on = m;
++    switch (g_part) {
++    case DIALOG: {
++        float ds, dx, dy;
++        dialog_at(on, &ds, &dx, &dy);
++        *gx = (int)floorf((x - dx) / ds) + (int)MEM32(on + P_X), *gy = (int)floorf((y - dy) / ds) + (int)MEM32(on + P_Y);
++        break;
++    }
++    case TOP:
++        x /= s;
++        *gx = (int)(x < TOP_LEFT ? x : x >= n - TOP_RIGHT ? x - n + g_mw : x + (g_mw - n) / 2), *gy = (int)(y / s);
++        break;
++    case BOTTOM:
++        x /= s;
++        *gx = (int)(x < n - BOT_RIGHT ? x : x - n + g_mw), *gy = g_h - 1 - (int)((g_mh - y) / s);
++        break;
++    default: {
++        int vw = (int)MEM32(g_view + P_W), vh = (int)MEM32(g_view + P_H);
++        *gx = (int)(x / g_z), *gy = top + (int)floorf((y - top * s) / g_z);
++        if (*gx >= vw) *gx = vw - 1;                              /* a drag stays on the map */
++        if (*gy < top) *gy = top;
++        if (*gy >= top + vh) *gy = top + vh - 1;
++    }
++    }
++    if (!m) {                                                     /* the picture's edges are the screen's: they scroll */
++        if (ox <= 0) *gx = 0;
++        if (oy <= 0) *gy = 0;
++        if (ox >= g_mw - 1) *gx = g_w - 1;
++        if (oy >= g_mh - 1) *gy = g_h - 1;
++    }
++    if (*gx < 0) *gx = 0;
++    if (*gy < 0) *gy = 0;
++    if (*gx >= g_w) *gx = g_w - 1;
++    if (*gy >= g_h) *gy = g_h - 1;
++}
++static void point(int *x, int *y) {                              /* the presenter's: a mouse message at x, y of the picture */
++    g_ox = *x, g_oy = *y;
++    if (g_live) to_game(g_ox, g_oy, x, y);
++}
++/* The page's locked mouse moved (web_fs.c); 0: the game's frame is the picture, move its cursor itself */
++int zoom_motion(int dx, int dy) {
++    if (!g_live) return 0;
++    g_ox += dx, g_oy += dy;
++    if (g_ox < 0) g_ox = 0;
++    if (g_oy < 0) g_oy = 0;
++    if (g_ox >= g_mw) g_ox = g_mw - 1;
++    if (g_oy >= g_mh) g_oy = g_mh - 1;
++    int gx, gy;
++    to_game(g_ox, g_oy, &gx, &gy);
++    hle_input_mouse(0x0200u, gx, gy);
++    return 1;
++}
++
++/* ---- the picture ---- */
++void edit_overlay_draw(uint8_t *px, int x, int y, int w, int h, int pitch, const uint32_t *pal);   /* edit_overlay.c */
++
++static hle_quad_t g_q[MAX_TEXT + 16];
++static int g_nq;
++static void quad(int layer, int key, float sx, float sy, float sw, float sh, float dx, float dy, float scale) {
++    if (g_nq == (int)N(g_q) || sw <= 0 || sh <= 0) return;
++    g_q[g_nq++] = (hle_quad_t){ layer, key, sx, sy, sw, sh, dx, dy, sw * scale, sh * scale };
++}
++
++static int layers(hle_layers_t *out) {
++    surf_t *b = g_live ? back() : NULL;
++    if (!b || !g_l[0].px[g_l[0].cur] || b->w != g_w || b->h != g_h) return 0;
++    uint32_t d[MAX_DIALOG], mp = MEM32(MEM32(GAME_PTR) + GAME_POINTER);
++    int top = top_rows(), nd = dialogs(d);
++    if (top < 1 || top > 100) return 0;
++    /* the pointer: the frame of it the game shows now */
++    surf_t *cs = NULL;
++    int cw = 0, ch = 0, hx = 0, hy = 0;
++    if (mp && MEM32(mp)) {
++        uint32_t f = MEM32(mp + 0x90), a = f < 16 ? MEM32(mp + 0x18 + 4 * f) : 0;
++        cs = a ? hle_dd_surf(MEM32(a + AREA_SURFACE)) : NULL;
++        if (cs && (cs->bpp != 8 || !cs->px)) cs = NULL;
++        cw = (int)MEM32(mp + 0x68), ch = (int)MEM32(mp + 0x6C), hy = (int)MEM32(mp + 0x98), hx = (int)MEM32(mp + 0x9C);
++        if (cs && cw > cs->w) cw = cs->w;
++        if (cs && ch > cs->h) ch = cs->h;
++        if (cw <= 0 || ch <= 0) cs = NULL;
++    }
++    int w = g_mw, rows = top + BAR_BOTTOM + (cs ? ch : 0);
++    for (int i = 0; i < nd; i++) {
++        if ((int)MEM32(d[i] + P_W) > w) w = (int)MEM32(d[i] + P_W);
++        rows += (int)MEM32(d[i] + P_H);
++    }
++    for (int i = 0; i < MAX_TEXT; i++) if (g_text[i].panel) rows += g_text[i].h;
++    uint8_t *px = layer(1, w, rows);
++    if (!px) return 0;
++    float s = g_s, n = g_mw / s, mid = n - TOP_LEFT - TOP_RIGHT;
++    int y = 0, vw = g_l[0].w, vh = g_l[0].h;
++    g_nq = 0;
++    quad(0, -1, 0, 0, vw, vh, 0, top * s, g_z);
++    for (int i = 0; i < top; i++) memcpy(px + (size_t)(y + i) * w, b->px + (size_t)i * b->pitch, g_mw);
++    int bars = y;
++    y += top;
++    for (int i = 0; i < BAR_BOTTOM; i++) memcpy(px + (size_t)(y + i) * w, b->px + (size_t)(g_h - BAR_BOTTOM + i) * b->pitch, g_mw);
++    int bottom = y;
++    y += BAR_BOTTOM;
++    for (int i = 0; i < MAX_TEXT; i++) {                          /* texts over the map, before the bars: those cover them */
++        if (!g_text[i].panel || !g_text[i].h || !MEM32(g_text[i].panel + P_ACTIVE) || !MEM32(g_text[i].panel + P_VISIBLE)) continue;
++        int tw = g_text[i].w < w ? g_text[i].w : w;
++        for (int r = 0; r < g_text[i].h; r++) memcpy(px + (size_t)(y + r) * w, g_text[i].px + (size_t)r * g_text[i].w, tw);
++        float ax = g_text[i].side < 0 ? 0 : g_text[i].side > 0 ? g_mw : g_mw / 2.f;
++        float t0 = top * s, t1 = g_mh - BAR_BOTTOM * s, ay = g_text[i].low == 0 ? t0 : g_text[i].low == 2 ? t1 : (t0 + t1) / 2;
++        quad(1, KEY, 0, y, tw, g_text[i].h, ax + g_text[i].x * s, ay + g_text[i].y * s, s);
++        y += g_text[i].h;
++    }
++    quad(1, -1, 0, bars, TOP_LEFT, top, 0, 0, s);
++    quad(1, -1, (g_mw - n) / 2 + TOP_LEFT, bars, mid, top, TOP_LEFT * s, 0, s);
++    quad(1, -1, g_mw - TOP_RIGHT, bars, TOP_RIGHT, top, g_mw - TOP_RIGHT * s, 0, s);
++    quad(1, -1, 0, bottom, n - BOT_RIGHT, BAR_BOTTOM, 0, g_mh - BAR_BOTTOM * s, s);
++    quad(1, -1, g_mw - BOT_RIGHT, bottom, BOT_RIGHT, BAR_BOTTOM, g_mw - BOT_RIGHT * s, g_mh - BAR_BOTTOM * s, s);
++    for (int k = 0; k < nd; k++) {
++        int dx = (int)MEM32(d[k] + P_X), dy = (int)MEM32(d[k] + P_Y), dw = (int)MEM32(d[k] + P_W), dh = (int)MEM32(d[k] + P_H);
++        float ds, ddx, ddy;
++        for (int i = 0; i < dh; i++) memcpy(px + (size_t)(y + i) * w, b->px + (size_t)(dy + i) * b->pitch + dx, dw);
++        edit_overlay_draw(px + (size_t)y * w, dx, dy, dw, dh, w, out->pal);
++        dialog_at(d[k], &ds, &ddx, &ddy);
++        quad(1, -1, 0, y, dw, dh, ddx, ddy, ds);
++        y += dh;
++    }
++    if (cs) {
++        for (int r = 0; r < ch; r++)
++            for (int x = 0; x < cw; x++) {
++                uint8_t c = cs->px[(size_t)r * cs->pitch + x];
++                px[(size_t)(y + r) * w + x] = cs->ck_src && c >= cs->ck_lo && c <= cs->ck_hi ? KEY : c;
++            }
++        quad(1, KEY, 0, y, cw, ch, g_ox - hx * s, g_oy - hy * s, s);
++    }
++    out->out_w = g_mw, out->out_h = g_mh, out->zoom = g_z, out->ui = g_s, out->zoom_min = 1 / grow(), out->ui_max = ui_max();
++    for (int i = 0; i < 2; i++)
++        out->layer[i].px = g_l[i].px[g_l[i].cur], out->layer[i].w = g_l[i].w, out->layer[i].h = g_l[i].h, out->layer[i].seq = g_l[i].seq;
++    g_l[0].out = g_l[0].cur, g_l[1].out = g_l[1].cur;
++    out->quads = g_q, out->nquads = g_nq;
++    return 1;
++}
++
++/* ---- at each pump: between the game's frames ---- */
++static void look(void) {
++    static int busy;
++    uint32_t game = MEM32(GAME_PTR), p = MEM32(PANEL_NOW);
++    if (busy || !game || !p || !g_on) return;
++    if (g_on < 0) {
++        g_on = known_exe();
++        if (!g_on) { fprintf(stderr, "[zoom] off: not the EMPIRESX.EXE it was made for (UPatch HD's)\n"); return; }
++        win32hle_register(shims);
++        g_shim_text = hle_resolve("aoe1!text_draw");
++        g_draw_view = MEM32(VIEW_VT + V_DRAW), MEM32(VIEW_VT + V_DRAW) = hle_resolve("aoe1!view_draw");
++    }
++    busy = 1;
++    int full = (int)MEM32(p + P_W) >= g_w && (int)MEM32(p + P_H) >= g_h;
++    if (MEM32(p) == SCREEN_VT && named(p, "Game Screen") && MEM32(p + SCREEN_VIEW)) {
++        if (p != g_screen || MEM32(p + SCREEN_VIEW) != g_view) g_live = 0, forget_texts();
++        g_screen = p, g_view = MEM32(p + SCREEN_VIEW);
++    } else if (full || !g_screen) {                              /* another whole screen: the game's is gone or behind it */
++        g_live = 0, g_screen = g_view = 0, forget_texts();
++        busy = 0;
++        return;
++    }
++    if (p == g_screen && MEM32(game + GAME_MODE) == 4) {
++        int sw = (int)MEM32(p + P_W), sh = (int)MEM32(p + P_H);
++        if (sw != g_w || sh != g_h) {                             /* 640x480 or 800x600, chosen in the game's settings */
++            g_live = 0;
++        } else {
++            float z, s;
++            clamp_wants(&z, &s);
++            int top = top_rows();
++            if (z < .999f && g_w == g_mw) g_live = 0, set_mode(game, (int)(g_mw * grow()) & ~7, (int)(g_mh * grow()) & ~7);
++            int vw = (int)ceilf(g_mw / z), vh = (int)ceilf((g_mh - (top + BAR_BOTTOM) * s) / z);
++            if (vw > g_w) vw = g_w;
++            if (vh > g_h - top - BAR_BOTTOM) vh = g_h - top - BAR_BOTTOM;
++            if (vw != (int)MEM32(g_view + P_W) || vh != (int)MEM32(g_view + P_H) || z != g_z || s != g_s || !g_live) {
++                view_consts(vw, vh, top - 20);
++                uint32_t a[4] = { MEM32(g_view + P_X), (uint32_t)top, (uint32_t)vw, (uint32_t)vh }, ecx = g_ecx;
++                g_z = z, g_s = s, g_live = 1;
++                g_ecx = g_view;
++                hle_call_guest(MEM32(MEM32(g_view) + V_SET_FIXED), 4, a);
++                g_ecx = ecx;
++                settle_children();
++                int gx, gy;
++                to_game(g_ox, g_oy, &gx, &gy), hle_input_cursor(gx, gy);   /* the mouse stayed, the map moved */
++            }
++        }
++        static uint32_t was;
++        uint32_t active = 0;
++        for (uint32_t k = MEM32(g_view + P_CHILDREN), i = 0; k && i < 200; i++, k = MEM32(k + 8)) {
++            if (!MEM32(k)) continue;
++            hook_child(MEM32(MEM32(k)));
++            active = active * 31 + (MEM32(MEM32(k) + P_ACTIVE) != 0);
++        }
++        if (active != was && g_live) settle_children();
++        was = active;
++    }
++    busy = 0;
++}
++
++static void poll_hook(void) {
++    if (g_prev_poll) g_prev_poll();
++    look();
++}
++
++void zoom_set(float zoom, float ui) {                            /* ui 0: automatic; below 0: as it is; zoom too */
++    if (zoom > 0) g_zoom = zoom;
++    if (ui >= 0) g_ui = ui;
++}
++static int wheel(int notches) {                                  /* on the map it zooms */
++    if (!g_live || modal()) return 0;
++    float z = g_z * powf(1.1f, (float)notches);
++    g_zoom = fabsf(z - 1) < .04f ? 1 : z;
++    return 1;
++}
++
++void zoom_install(void) {
++    const char *v = getenv("AOE1_LAYERS");
++    if (v && !strcmp(v, "0")) { fprintf(stderr, "[zoom] off\n"); return; }
++    if ((v = getenv("AOE1_ZOOM")) && atof(v) > 0) g_zoom = (float)atof(v);
++    if ((v = getenv("AOE1_UI_SCALE"))) g_ui = (float)atof(v);
++    g_prev_poll = hle_screen_poll_hook, hle_screen_poll_hook = poll_hook;
++    hle_screen_layers_hook = layers;
++    hle_screen_point_hook = point;
++    hle_screen_wheel_hook = wheel;
++}
+diff --git a/src/web/web_fs.c b/src/web/web_fs.c
+index 281f364..c69a8f5 100644
+--- a/src/web/web_fs.c
++++ b/src/web/web_fs.c
+@@ -83,6 +83,14 @@ EMSCRIPTEN_KEEPALIVE void web_input_button(int btn, int down) {
+     pthread_mutex_unlock(&g_web_in_lock);
+ }
+ 
++int zoom_motion(int dx, int dy);       /* src/linux/zoom.c: the picture is put together from layers */
++void zoom_set(float zoom, float ui);
++
++/* The page's zoom and interface scale, in thousandths (ui 0: automatic, below 0: as it is). */
++EMSCRIPTEN_KEEPALIVE void web_zoom(int zoom, int ui) {
++    zoom_set((float)zoom / 1000, ui < 0 ? -1 : (float)ui / 1000);
++}
++
+ static void web_input_poll(void) {
+     if (g_prev_web_poll) g_prev_web_poll();
+     web_input_ev_t batch[WEB_INPUT_CAP];
+@@ -95,7 +103,7 @@ static void web_input_poll(void) {
+     pthread_mutex_unlock(&g_web_in_lock);
+     for (int i = 0; i < n; i++) {
+         if (batch[i].kind == 0) {
+-            hle_input_motion(batch[i].a, batch[i].b);
++            if (!zoom_motion(batch[i].a, batch[i].b)) hle_input_motion(batch[i].a, batch[i].b);
+         } else {
+             int gx = 0, gy = 0;
+             hle_input_position(&gx, &gy);
+diff --git a/tools/native/native.mk b/tools/native/native.mk
+index 81ef1aa..3d6b872 100644
+--- a/tools/native/native.mk
++++ b/tools/native/native.mk
+@@ -31,7 +31,7 @@ $(PC)/win32hle/%.c $(PC)/win32hle/%.h $(PC)/recomp32/%.h: $(PC_STAMP) ;
+ # few symbols the lifted code expects from them come from src/linux/runtime_glue.c.
+ RT_SRC  :=
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/widescreen.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/zoom.c src/linux/widescreen.c \
+            src/net/dplay_net.c src/net/net_queue.c src/net/net_native.c
+ 
+ SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_ttf freetype2)
+@@ -55,7 +55,7 @@ $(OBJ)/gen/%.o: $(GEN)/%.c | $(PC_STAMP)
+ 	@mkdir -p $(dir $@)
+ 	$(CC) $(CFLAGS_GEN) -c $< -o $@
+ 
+-$(OBJ)/gen/recomp_0002.o $(OBJ)/gen/recomp_0004.o $(OBJ)/gen/recomp_0010.o: src/linux/widescreen_hooks.h $(PC_STAMP)
++$(OBJ)/gen/recomp_0002.o $(OBJ)/gen/recomp_0004.o $(OBJ)/gen/recomp_0005.o $(OBJ)/gen/recomp_0010.o: src/linux/widescreen_hooks.h $(PC_STAMP)
+ 
+ $(OBJ)/hle/%.o: $(PC)/win32hle/%.c $(PC_STAMP)
+ 	@mkdir -p $(dir $@)
+diff --git a/tools/web/web.mk b/tools/web/web.mk
+index 761e033..1b716b7 100644
+--- a/tools/web/web.mk
++++ b/tools/web/web.mk
+@@ -29,7 +29,7 @@ HLE_SRC := $(addprefix $(PC)/win32hle/,$(notdir $(filter-out %_selftest.c,$(wild
+ $(PC)/win32hle/%.c: $(PC_COPY)/.patched ;
+ .SECONDARY:
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/widescreen.c src/web/web_fs.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/zoom.c src/linux/widescreen.c src/web/web_fs.c \
+            src/net/dplay_net.c src/net/net_queue.c src/web/net_web.c
+ 
+ PORTS   := -sUSE_SDL=2 -sUSE_SDL_TTF=2 -sUSE_FREETYPE=1 -sUSE_ZLIB=1
+@@ -69,7 +69,7 @@ $(OBJ)/gen/%.o: $(GEN)/%.c | $(PC_COPY)/.patched
+ 	@mkdir -p $(dir $@)
+ 	$(CC) $(CFLAGS_GEN) -c $< -o $@
+ 
+-$(OBJ)/gen/recomp_0002.o $(OBJ)/gen/recomp_0004.o $(OBJ)/gen/recomp_0010.o: src/linux/widescreen_hooks.h $(PC_COPY)/.patched
++$(OBJ)/gen/recomp_0002.o $(OBJ)/gen/recomp_0004.o $(OBJ)/gen/recomp_0005.o $(OBJ)/gen/recomp_0010.o: src/linux/widescreen_hooks.h $(PC_COPY)/.patched
+ 
+ $(OBJ)/hle/%.o: $(PC)/win32hle/%.c $(PC_COPY)/.patched
+ 	@mkdir -p $(dir $@)
+diff --git a/web/index.html b/web/index.html
+index 1688740..f40b376 100644
+--- a/web/index.html
++++ b/web/index.html
+@@ -305,6 +305,11 @@
+     accent-color: var(--accent);
+     cursor: pointer;
+   }
++  #zoom-group { display: inline-flex; align-items: center; gap: 4px; }
++  #zoom-group[hidden] { display: none; }
++  #zoom-group label { font-size: 12px; color: #b8b5ad; margin: 0 4px; }
++  #zoom-group select { font-size: 12px; padding: 2px 4px; width: auto; }
++  #zoom-reset { min-width: 52px; }
+   #game-ui button {
+     margin: 0;
+     padding: 4px 10px;
+@@ -773,6 +778,10 @@
+             <option value="crt">CRT (Scanlines)</option>
+           </select>
+         </div>
++        <div class="field-group">
++          <label class="field-label" for="ui-select">Interface Size (in a game)</label>
++          <select id="ui-select"><option value="0">Auto</option><option value="1">100%</option><option value="1.25">125%</option><option value="1.5">150%</option><option value="1.75">175%</option><option value="2">200%</option><option value="2.5">250%</option><option value="3">300%</option></select>
++        </div>
+         <button id="apply-res" class="primary" hidden>Apply &amp; Restart</button>
+       </div>
+ 
+@@ -858,6 +867,12 @@
+     <button id="hud-saves-btn" title="Saved games, replays &amp; scenarios">💾</button>
+     <button id="mute-btn" title="Mute / unmute audio (Alt+M)">🔊</button>
+     <input id="volume-slider" type="range" min="0" max="100" value="80" title="Master volume" aria-label="Master volume">
++    <span id="zoom-group" hidden>
++      <button id="zoom-out" title="Zoom out (mouse wheel · Alt+Minus)">−</button>
++      <button id="zoom-reset" title="The map's zoom: click for 100% (Alt+0)">100%</button>
++      <button id="zoom-in" title="Zoom in (mouse wheel · Alt+Plus)">+</button>
++      <label title="Size of the bars, texts and dialogs in a game">UI <select id="ui-select-hud" aria-label="Interface size"><option value="0">Auto</option><option value="1">100%</option><option value="1.25">125%</option><option value="1.5">150%</option><option value="1.75">175%</option><option value="2">200%</option><option value="2.5">250%</option><option value="3">300%</option></select></label>
++    </span>
+     <button id="scale-btn" title="Cycle scaling filter (Smooth / Sharp / CRT)">Smooth</button>
+     <button id="online-btn" title="Open multiplayer rooms &amp; saves"><span id="hud-online-dot"></span> <span id="hud-online-label">Online</span></button>
+     <button id="hud-help-btn" title="Keyboard shortcuts">?</button>
+@@ -877,11 +892,13 @@
+       <dt>Alt+M</dt><dd>Mute / unmute game audio</dd>
+       <dt>Alt+H</dt><dd>Show / hide the top bar (it also appears when the mouse rests on the top edge)</dd>
+       <dt>Alt+L</dt><dd>Lock / unlock mouse for edge scrolling (Esc to release)</dd>
++      <dt>Mouse wheel</dt><dd>Zoom the map in and out (also Alt+Plus, Alt+Minus; Alt+0 for 100%)</dd>
+       <dt>H / .</dt><dd>Select Town Center / cycle Idle Villager (in-game)</dd>
+       <dt>Enter</dt><dd>In-game multiplayer chat</dd>
+     </dl>
+     <p style="margin:14px 0 0;font-size:12px;color:var(--dim)">All standard Age of Empires hotkeys and control groups (Ctrl+1–9) work in-game. Drag &amp; drop saves, replays, or scenarios onto the lobby panel to import them.</p>
+     <p style="margin:8px 0 0;font-size:12px;color:var(--dim)">Single-player games save themselves every 5 minutes of play: the newest three are in Saved Game as “Autosave …”. Put ?autosave=10 in the address for every 10 minutes, ?autosave=0 for none.</p>
++    <p style="margin:8px 0 0;font-size:12px;color:var(--dim)">The size of the bars, texts and dialogs in a game is “UI” in the top bar: Auto makes them larger on higher resolutions.</p>
+     <button id="help-close" class="primary" style="margin-top:14px;width:100%">Close</button>
+   </div>
+ </div>
+diff --git a/web/page.js b/web/page.js
+index f75c2da..23aed5c 100644
+--- a/web/page.js
++++ b/web/page.js
+@@ -762,6 +762,7 @@ function initWebGL(canvas) {
+     if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) { gl.deleteShader(sh); return null; }
+     return sh;
+   };
++  const layers = initLayersGL(gl, compile);
+   const vs = compile(gl.VERTEX_SHADER,
+     'attribute vec2 aPos; varying vec2 vTex; void main(){ vTex = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5); gl_Position = vec4(aPos, 0.0, 1.0); }');
+   const fs = compile(gl.FRAGMENT_SHADER,
+@@ -786,8 +787,18 @@ function initWebGL(canvas) {
+   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
+-  let curW = 0, curH = 0, curSmooth = null, scratch = null;
+-  return (src, w, h, smooth) => {
++  let curW = 0, curH = 0, curSmooth = null, scratch = null, layered = false;
++  const draw = (src, w, h, smooth) => {
++    if (layered) {                       // the layers used the context: back to the frame's own state
++      layered = false;
++      gl.useProgram(prog);
++      gl.disable(gl.BLEND);
++      gl.activeTexture(gl.TEXTURE0);
++      gl.bindTexture(gl.TEXTURE_2D, tex);
++      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
++      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
++      curW = curH = 0;
++    }
+     if (curW !== w || curH !== h) {
+       canvas.width = w; canvas.height = h;
+       gl.viewport(0, 0, w, h);
+@@ -806,8 +817,144 @@ function initWebGL(canvas) {
+     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGB, gl.UNSIGNED_SHORT_5_6_5, scratch);
+     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+   };
++  draw.layers = layers && ((...a) => { layered = true; layers(canvas, ...a); });
++  return draw;
++}
++
++// The picture from layers (src/linux/zoom.c, aoe1-on-browser patches/aoe1/0016): two images of 8-bit pixels and
++// rectangles of them to draw in order, each at its own scale, at the display's own pixels. The colours are looked up
++// here, then blended: enlarged, a pixel keeps its size with soft edges (smooth) or hard ones (sharp); reduced, the
++// pixels under one are averaged.
++function initLayersGL(gl, compile) {
++  if (gl.getParameter(gl.MAX_TEXTURE_SIZE) < 4096) return null;
++  const vs = compile(gl.VERTEX_SHADER, `attribute vec2 aPos; uniform vec4 uSrc, uDst; varying vec2 vAt;
++    void main(){ vec2 t = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5); vAt = uSrc.xy + t * uSrc.zw;
++      vec2 p = uDst.xy + t * uDst.zw; gl_Position = vec4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0); }`);
++  const fs = compile(gl.FRAGMENT_SHADER, `precision highp float; varying vec2 vAt; uniform sampler2D uPix, uPal;
++    uniform vec4 uSrc; uniform vec2 uSize, uScale; uniform float uKey, uSharp;
++    vec4 texel(vec2 p){ p = clamp(p, floor(uSrc.xy), ceil(uSrc.xy + uSrc.zw) - 1.0);
++      float i = floor(texture2D(uPix, (p + 0.5) / uSize).r * 255.0 + 0.5);
++      return abs(i - uKey) < 0.5 ? vec4(0.0) : vec4(texture2D(uPal, vec2((i + 0.5) / 256.0, 0.5)).rgb, 1.0); }
++    vec4 at(vec2 a){ vec2 p = a - 0.5, b = floor(p), f = p - b, k = max(uScale, 1.0);
++      f = uSharp > 0.5 && uScale.x >= 1.0 ? step(0.5, f) : clamp((f - 0.5) * k + 0.5, 0.0, 1.0);
++      return mix(mix(texel(b), texel(b + vec2(1.0, 0.0)), f.x), mix(texel(b + vec2(0.0, 1.0)), texel(b + 1.0), f.x), f.y); }
++    void main(){ if (uScale.x > 0.55) { gl_FragColor = at(vAt); return; }
++      vec2 d = 0.25 / uScale;
++      gl_FragColor = 0.25 * (at(vAt - d) + at(vAt + d) + at(vAt + vec2(d.x, -d.y)) + at(vAt + vec2(-d.x, d.y))); }`);
++  if (!vs || !fs) return null;
++  const prog = gl.createProgram();
++  gl.attachShader(prog, vs);
++  gl.attachShader(prog, fs);
++  gl.linkProgram(prog);
++  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
++  const u = {};
++  for (const n of ['uSrc', 'uDst', 'uPix', 'uPal', 'uSize', 'uScale', 'uKey', 'uSharp']) u[n] = gl.getUniformLocation(prog, n);
++  const pos = gl.getAttribLocation(prog, 'aPos');
++  const texture = () => {
++    const t = gl.createTexture();
++    gl.bindTexture(gl.TEXTURE_2D, t);
++    for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST);
++    for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
++    return t;
++  };
++  const pal = texture(), pix = [0, 1].map(() => ({ tex: texture(), w: 0, h: 0, seq: -1, buf: null }));
++  // l: { outW, outH, pal: Uint8Array(1024), layer: [{ px, w, h, seq } x2], quads: Float32Array, n }, views of the
++  // game's (shared) memory, which WebGL doesn't take: copied first
++  return (canvas, l, outW, outH, sharp) => {
++    if (canvas.width !== outW || canvas.height !== outH) { canvas.width = outW; canvas.height = outH; }
++    gl.viewport(0, 0, outW, outH);
++    gl.useProgram(prog);
++    gl.enableVertexAttribArray(pos);
++    gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 0, 0);
++    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
++    gl.activeTexture(gl.TEXTURE1);
++    gl.bindTexture(gl.TEXTURE_2D, pal);
++    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, l.pal.slice());
++    gl.activeTexture(gl.TEXTURE0);
++    l.layer.forEach((s, i) => {
++      const t = pix[i], n = s.w * s.h;
++      if (t.seq === s.seq && t.w === s.w && t.h === s.h) return;
++      gl.bindTexture(gl.TEXTURE_2D, t.tex);
++      if (!t.buf || t.buf.length < n) t.buf = new Uint8Array(n);
++      t.buf.set(s.px);
++      const px = t.buf.subarray(0, n);
++      if (t.w !== s.w || t.h !== s.h) gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, s.w, s.h, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, px);
++      else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, s.w, s.h, gl.LUMINANCE, gl.UNSIGNED_BYTE, px);
++      t.w = s.w; t.h = s.h; t.seq = s.seq;
++    });
++    gl.uniform1i(u.uPix, 0);
++    gl.uniform1i(u.uPal, 1);
++    gl.uniform1f(u.uSharp, sharp ? 1 : 0);
++    gl.clearColor(0, 0, 0, 1);
++    gl.clear(gl.COLOR_BUFFER_BIT);
++    gl.enable(gl.BLEND);
++    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
++    for (let k = 0; k < l.n; k++) {
++      const [i, key, sx, sy, sw, sh, dx, dy, dw, dh] = l.quads.subarray(k * 10, k * 10 + 10);
++      gl.bindTexture(gl.TEXTURE_2D, pix[i].tex);
++      gl.uniform2f(u.uSize, pix[i].w, pix[i].h);
++      gl.uniform4f(u.uSrc, sx, sy, sw, sh);
++      gl.uniform4f(u.uDst, dx / l.outW, dy / l.outH, dw / l.outW, dh / l.outH);
++      gl.uniform2f(u.uScale, dw / sw * outW / l.outW, dh / sh * outH / l.outH);
++      gl.uniform1f(u.uKey, key);
++      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
++    }
++  };
+ }
+ 
++// --- The map's zoom and the interface's scale (src/linux/zoom.c; only in a game, and with UPatch HD in) ---
++// Wheel or Alt+Plus / Alt+Minus / Alt+0, and the top bar's buttons; the scale in the top bar and on the start page.
++const ZOOM_MAX = 3;
++let zoomLive = false, zoomMin = 0.5, uiMax = 3;
++let mapZoom = (() => { try { const v = parseFloat(localStorage.getItem('aoe1.zoom')); return v >= 0.5 && v <= ZOOM_MAX ? v : 1; } catch { return 1; } })();
++let uiScale = (() => { try { const v = parseFloat(localStorage.getItem('aoe1.ui')); return v >= 1 && v <= 4 ? v : 0; } catch { return 0; } })();   // 0: automatic
++let layersOk = true;                   // false without WebGL: then the game shows its own frame (AOE1_LAYERS=0)
++function sendZoom() {
++  try { activeModule?._web_zoom?.(Math.round(mapZoom * 1000), Math.round(uiScale * 1000)); } catch {}
++}
++function setZoom(z) {
++  if ((mapZoom < 0.999 && z > 1) || (mapZoom > 1.001 && z < 1) || Math.abs(z - 1) < 0.01) z = 1;   // stops at 100% on its way
++  mapZoom = Math.min(ZOOM_MAX, Math.max(zoomMin, z));
++  try { localStorage.setItem('aoe1.zoom', String(mapZoom)); } catch {}
++  $('zoom-reset').textContent = `${Math.round(mapZoom * 100)}%`;
++  sendZoom();
++}
++function setUiScale(s) {
++  uiScale = s >= 1 ? s : 0;
++  try { localStorage.setItem('aoe1.ui', String(uiScale)); } catch {}
++  for (const id of ['ui-select', 'ui-select-hud']) $(id).value = String(uiScale);
++  sendZoom();
++}
++function zoomShown(live, zmin, umax) { // each frame: are there layers, and their limits
++  if (live !== zoomLive) {
++    zoomLive = live;
++    $('zoom-group').hidden = !live;
++  }
++  if (!live || (zmin === zoomMin && umax === uiMax)) return;
++  zoomMin = zmin;
++  uiMax = umax;
++  for (const id of ['ui-select', 'ui-select-hud'])
++    for (const o of $(id).options) o.disabled = parseFloat(o.value) > uiMax + 0.001;
++  if (mapZoom < zoomMin) setZoom(zoomMin);
++}
++$('zoom-reset').textContent = `${Math.round(mapZoom * 100)}%`;
++$('zoom-in').onclick = () => { setZoom(mapZoom * 1.1); $('canvas').focus(); };
++$('zoom-out').onclick = () => { setZoom(mapZoom / 1.1); $('canvas').focus(); };
++$('zoom-reset').onclick = () => { setZoom(1); $('canvas').focus(); };
++for (const id of ['ui-select', 'ui-select-hud']) {
++  $(id).value = String(uiScale);
++  if ($(id).selectedIndex < 0) $(id).value = '0';
++  $(id).onchange = () => { setUiScale(parseFloat($(id).value)); if (id === 'ui-select-hud') $('canvas').focus(); };
++}
++window.addEventListener('wheel', (e) => {
++  if (!zoomLive || !gameRunning || !$('setup').hidden || !$('help-overlay').hidden) return;
++  if (e.target !== $('canvas') && document.pointerLockElement !== $('canvas')) return;
++  e.preventDefault();
++  e.stopImmediatePropagation();
++  const px = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 100 : 1);   // a notch is 100 (or 120) pixels, 3 lines
++  if (px) setZoom(mapZoom * Math.pow(1.1, -Math.max(-3, Math.min(3, px / (e.ctrlKey ? 12 : 100)))));   // ctrl: a pinch
++}, { capture: true, passive: false });
++
+ const VALID_RES = ['800', '1024', '1280', '1280x720', '1366x768', '1600x900', '1920x1080'];
+ const WIDE_RES = [[1920, 1080], [1600, 900], [1366, 768], [1280, 720]];
+ // 'auto' picks the largest 16:9 mode that fits the physical screen, so a
+@@ -948,8 +1095,27 @@ function presenter(module) {
+   const sdl = $('canvas'), scr = $('screen'), scan = $('crt-scanlines');
+   const glDraw = initWebGL(scr);
+   const ctx = glDraw ? null : scr.getContext('2d');
++  layersOk = Boolean(glDraw && glDraw.layers);
+   let img = null, firstFrame = true, lastFrameW = 0, lastFrameH = 0, lastSdlMode = null;
+-  return {
++  const hooks = {
++    // The picture from layers: at k, 16 numbers, the palette and the rectangles (pcrecomp's screen.c, web_layers).
++    // Drawn at the next refresh; the game sends no other until the last number's address is cleared.
++    ra2Layers(k, ...at) {
++      const done = () => Atomics.store(module.HEAP32, module.HEAPU32[(k >> 2) + 15] >> 2, 0);
++      if (!layersOk || (document.hidden && !firstFrame)) { done(); return; }
++      requestAnimationFrame(() => { try { hooks.drawLayers(k, ...at); } finally { done(); } });
++    },
++    drawLayers(k, dx, dy, dw, dh, cw, ch) {
++      if (sdl.hidden) sdl.hidden = false;
++      const H = module.HEAPU32.subarray(k >> 2, (k >> 2) + 16);
++      const [outW, outH, n] = H, part = (i) => ({ px: module.HEAPU8.subarray(H[i], H[i] + H[i + 1] * H[i + 2]), w: H[i + 1], h: H[i + 2], seq: H[i + 3] });
++      const quads = new Float32Array(module.HEAPU8.buffer, k + 64 + 1024, n * 10);
++      const l = { outW, outH, n, quads, layer: [part(5), part(9)], pal: module.HEAPU8.subarray(k + 64, k + 64 + 1024) };
++      zoomShown(true, H[13] / 1000, H[14] / 1000);
++      hooks.shown(outW, outH, dx, dy, dw, dh, cw, ch);
++      const r = scr.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
++      if (r.width > 0) glDraw.layers(l, Math.round(r.width * dpr), Math.round(r.height * dpr), scaleMode === 'sharp');
++    },
+     ra2Present(fb, w, h, dx, dy, dw, dh, mode, cw, ch) {
+       if (document.hidden && !firstFrame) return;
+       if (sdl.hidden) sdl.hidden = false;
+@@ -970,6 +1136,11 @@ function presenter(module) {
+         }
+         ctx.putImageData(img, 0, 0);
+       }
++      zoomShown(false);
++      hooks.shown(w, h, dx, dy, dw, dh, cw, ch);
++    },
++    // A frame of w x h went up at dx..dh of the canvas' cw x ch
++    shown(w, h, dx, dy, dw, dh, cw, ch) {
+       if (lastFrameW !== w || lastFrameH !== h) {
+         lastFrameW = w;
+         lastFrameH = h;
+@@ -1023,6 +1194,7 @@ function presenter(module) {
+       if (scan) scan.hidden = !!open || (scaleMode !== 'crt');
+     },
+   };
++  return hooks;
+ }
+ 
+ // --- Audio context resume & mute keep-alive (keeps Chromium active-audio tab exemption) ---
+@@ -1960,6 +2132,9 @@ async function play(launch) {
+       m.ENV.AOE2_RESOLUTION = launchedRes;
+       if (RES_PARAM) m.ENV.AOE1_RES = RES_PARAM;   // UPatch HD's build (resProblem)
+       if (AUTOSAVE_PARAM) m.ENV.AOE1_AUTOSAVE = AUTOSAVE_PARAM;
++      m.ENV.AOE1_ZOOM = String(mapZoom);              // the map's zoom, the interface's scale (src/linux/zoom.c)
++      m.ENV.AOE1_UI_SCALE = String(uiScale);
++      if (!layersOk) m.ENV.AOE1_LAYERS = '0';
+       if (debugTrace) m.ENV.AOE2_TRACE_VIDEO = '1', m.ENV.AOE2_TRACE_DPLAY = '1', m.ENV.AOE2_TRACE_CDAUDIO = '1', m.ENV.HLE_FILETRACE = '1';
+       if (launch && launch.lobby) {
+         m.ENV.AOE2_ARGS = 'LOBBY';
+@@ -2309,6 +2484,7 @@ $('help-overlay').onclick = (e) => {
+ 
+ // The Alt shortcuts go by the key's place (e.code): on a Mac, Option+L types '¬' (e.key), Option+M 'µ', Option+H '˙',
+ // so e.key never matched there. On a Mac the page calls the key Option (keyNames, at start).
++const ZOOM_KEYS = { Equal: 1.1, NumpadAdd: 1.1, Minus: 1 / 1.1, NumpadSubtract: 1 / 1.1, Digit0: 0, Numpad0: 0 };
+ // Capture-phase keyboard handler registered BEFORE aoe2.js loads so SDL2's
+ // window capture listener never steals keystrokes when #setup or #help-overlay is open.
+ window.addEventListener('keydown', (e) => {
+@@ -2362,6 +2538,12 @@ window.addEventListener('keydown', (e) => {
+     e.stopImmediatePropagation();
+     return;
+   }
++  if (e.altKey && !e.ctrlKey && !e.metaKey && zoomLive && ZOOM_KEYS[e.code] !== undefined) {
++    e.preventDefault();
++    setZoom(ZOOM_KEYS[e.code] ? mapZoom * ZOOM_KEYS[e.code] : 1);
++    e.stopImmediatePropagation();
++    return;
++  }
+   if (e.altKey && e.code === 'KeyL' && !e.ctrlKey && !e.metaKey) {
+     e.preventDefault();
+     togglePointerLock();
