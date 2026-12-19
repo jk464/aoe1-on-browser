@@ -158,16 +158,23 @@ docker build -f docker/Dockerfile.base -t aoe1-base:latest docker
 
 # ---- the port, at the revision our patches are made against, with them applied (once: remove src/ to start over)
 mkdir -p iso logs
-if [[ ! -f src/.aoe1-patched ]]; then
-  rm -rf src; git init -q src
-  git -C src remote add origin "$UPSTREAM"
-  git -C src fetch -q --depth 1 origin "$UPSTREAM_REV"
-  git -C src -c advice.detachedHead=false checkout -q FETCH_HEAD
-  git -C src submodule update -q --init --recursive
+# once per set of patches: when they change, the port goes back to UPSTREAM_REV and takes them again (what was built
+# from unchanged files is kept)
+want=$(cat patches/aoe1/*.patch | sha256sum)
+if [[ ! -f src/.aoe1-patched || $(<src/.aoe1-patched) != "$want" ]]; then
+  if [[ -f src/.aoe1-patched && $(git -C src rev-parse HEAD) == "$UPSTREAM_REV" ]]; then
+    git -C src checkout -q . && git -C src clean -qfd -e build -e orig
+  else
+    rm -rf src; git init -q src
+    git -C src remote add origin "$UPSTREAM"
+    git -C src fetch -q --depth 1 origin "$UPSTREAM_REV"
+    git -C src -c advice.detachedHead=false checkout -q FETCH_HEAD
+    git -C src submodule update -q --init --recursive
+  fi
   for p in patches/aoe1/*.patch; do
     git -C src apply "$HERE/$p" || { echo "${p##*/} does not apply" >&2; exit 1; }
   done
-  touch src/.aoe1-patched
+  echo "$want" > src/.aoe1-patched
 fi
 
 # ---- the game files
