@@ -1,0 +1,100 @@
+aoe1: the page can be run embedded in another (WasmArch)
+
+With window.wasmarch set before page.js loads, it keeps the game in that folder of the browser storage (and
+web_fs.c, told by AOE_OPFS_DIR, reads it there), leaves service workers and caches alone, and calls
+window.wasmarch.exit instead of showing its lobby when the game ends. Without it nothing changes.
+
+diff --git a/src/web/web_fs.c b/src/web/web_fs.c
+index c69a8f5..822c2c7 100644
+--- a/src/web/web_fs.c
++++ b/src/web/web_fs.c
+@@ -11,6 +11,7 @@
+ #include <pthread.h>
+ #include <stdint.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <sys/stat.h>
+ 
+ #include <emscripten.h>
+@@ -48,7 +49,11 @@ const char *web_game_root(void) {
+             fprintf(stderr, "[web] cannot mount the origin private file system\n");
+         mounted = 1;
+     }
+-    return "/opfs/aoe2";
++    /* a page that embeds the game keeps it in a folder of its own (web/page.js OPFS_DIR) */
++    static char root[64];
++    const char *dir = getenv("AOE_OPFS_DIR");
++    snprintf(root, sizeof root, "/opfs/%s", dir && *dir ? dir : "aoe2");
++    return root;
+ }
+ 
+ /* Invalidate win32hle's cached directory listings after browser OPFS writes. */
+diff --git a/web/page.js b/web/page.js
+index d9eed27..59fea35 100644
+--- a/web/page.js
++++ b/web/page.js
+@@ -61,7 +61,12 @@ function skip(path) {
+   return p.startsWith('cdrom/') || p.endsWith('.avi') || p.endsWith('.cab') || p === 'cdrom.label' || p.split('/').pop() === MARK;
+ }
+ 
+-async function root() { return (await navigator.storage.getDirectory()).getDirectoryHandle('aoe2', { create: true }); }
++// Embedded: another page runs this one in a frame and sets window.wasmarch = { dir, exit(message) } before it
++// (aoe1-on-browser wasmarch/adapter.js): its own storage folder, no service worker or cache of ours, and leaving
++// the game hands back to that page instead of showing the lobby.
++const EMBED = window.wasmarch || null;
++const OPFS_DIR = EMBED?.dir || 'aoe2';
++async function root() { return (await navigator.storage.getDirectory()).getDirectoryHandle(OPFS_DIR, { create: true }); }
+ 
+ async function dirOf(base, path, create) {
+   let d = base;
+@@ -1967,6 +1972,16 @@ function closeOnline() {
+ 
+ function returnToLobby(msg) {
+   exitPointerLockIfHeld();
++  if (EMBED) {
++    try { activeModule?.closeRelay?.(); } catch {}
++    gameRunning = false;
++    stopPingPolling();
++    releaseWakeLock();
++    releaseSessionLock();
++    stopGameTimer();
++    EMBED.exit(msg || '');
++    return;
++  }
+   try { activeModule?.closeRelay?.(); } catch {}
+   gameRunning = false;
+   activeModule = null;
+@@ -2149,6 +2164,7 @@ async function play(launch) {
+     preRun: [(m) => {
+       activeModule = m;
+       m.ENV.AOE2_ACCEPT_EULA = '1';
++      m.ENV.AOE_OPFS_DIR = OPFS_DIR;
+       m.ENV.AOE2_RESOLUTION = launchedRes;
+       if (RES_PARAM) m.ENV.AOE1_RES = RES_PARAM;   // UPatch HD's build (resProblem)
+       if (AUTOSAVE_PARAM) m.ENV.AOE1_AUTOSAVE = AUTOSAVE_PARAM;
+@@ -2262,7 +2278,7 @@ async function syncBuildVersion() {
+     buildVersion = j.version;
+     $('version').textContent = 'v' + buildVersion;
+     const prev = localStorage.getItem('aoe2.version');
+-    if (prev !== buildVersion) {
++    if (prev !== buildVersion && !EMBED) {
+       if ('caches' in window) {
+         const keys = await caches.keys();
+         await Promise.all(keys.map((k) => caches.delete(k)));
+@@ -2380,6 +2396,7 @@ async function init() {
+   document.head.appendChild(link);
+   await refresh();
+   if (openLobbyOnBoot) {
++    if (EMBED) { EMBED.exit('That game is no longer open to join.'); return; }
+     $('loading').hidden = true;
+     openOnline();
+     return;
+@@ -2590,7 +2607,7 @@ window.addEventListener('pagehide', () => {
+   releaseSessionLock();
+ });
+ 
+-if ('serviceWorker' in navigator) {
++if ('serviceWorker' in navigator && !EMBED) {
+   const hadController = Boolean(navigator.serviceWorker.controller);
+   navigator.serviceWorker.register('sw.js').then((reg) => {
+     reg.addEventListener('updatefound', () => {

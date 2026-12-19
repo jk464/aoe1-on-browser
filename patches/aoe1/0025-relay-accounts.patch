@@ -1,0 +1,124 @@
+aoe1: the relay can ask a login who is connecting (WasmArch)
+
+With AOE_RELAY_AUTH set, a browser needs a valid session cookie and plays under its account name; what it sends
+as its name is ignored. Without it nothing changes.
+
+diff --git a/tools/net/relay.py b/tools/net/relay.py
+index d6e972a..e793112 100644
+--- a/tools/net/relay.py
++++ b/tools/net/relay.py
+@@ -45,6 +45,7 @@ import signal
+ import struct
+ import time
+ import urllib.parse
++import urllib.request
+ 
+ import websockets
+ 
+@@ -169,6 +170,7 @@ class Conn:
+     def __init__(self, send, peer):
+         self.send, self.peer, self.n = send, peer, next(Conn.ids)
+         self.name, self.room = b"?", None
++        self.account = None            # the logged-in name, when ACCOUNT_AUTH is set: the only name it may use
+ 
+ 
+ class Relay:
+@@ -248,6 +250,8 @@ class Relay:
+         t, req = r.u8(), r.u32()
+         if t == HELLO:
+             c.name = r.str()
++            if c.account:
++                c.name = c.account
+             log.info("#%d %s: hello %r", c.n, c.peer, c.name)
+             return await self.reply(c, req, DP_OK)
+         if t == LIST:
+@@ -296,6 +300,8 @@ class Relay:
+             if len(room.players) >= MAX_PLAYERS_PER_ROOM:
+                 return await self.reply(c, req, DPERR_NONEWPLAYERS)
+             flags, short, long_, data = r.u32(), r.str(), r.str(), r.blob()
++            if c.account:
++                short = long_ = c.account
+             p = Player(next(self.pids), c, flags, short, long_, data)
+             room.players[p.id] = p
+             log.info("#%d player %08X %r in %r", c.n, p.id, short, room.name)
+@@ -345,7 +351,11 @@ class Relay:
+             return await self.reply(c, req, DP_OK if p else DPERR_INVALIDPLAYER)
+         if t == SETPNAME:
+             pid, short, long_ = r.u32(), r.str(), r.str()
++            if c.account:
++                short = long_ = c.account
+             p = room.players.get(pid)
++            if c.account and p and p.conn is not c:
++                p = None
+             if p:
+                 p.short, p.long = short, long_
+                 await self.to_room(room, struct.pack("<BII", SYS_SETPNAME, 0, pid) + s(short) + s(long_), but=c)
+@@ -429,6 +439,23 @@ def _build_http_response(arg1, status, headers_list, body):
+     return ws_http11.Response(int(status), status.phrase, hdrs, body)
+ 
+ 
++# A login in front of the relay (WasmArch): with AOE_RELAY_AUTH set to a URL that answers 204 and
++# X-Wasmarch-User for a valid session cookie, only logged-in browsers are let in, and each is known by that name,
++# whatever it says. The TCP port for native clients is then not opened.
++ACCOUNT_AUTH = os.environ.get("AOE_RELAY_AUTH") or ""
++
++
++def account_of(headers):
++    """The account name (bytes) the request's cookie belongs to, or None."""
++    try:
++        req = urllib.request.Request(ACCOUNT_AUTH, headers={"Cookie": _hdr_get(headers, "cookie")})
++        with urllib.request.urlopen(req, timeout=10) as res:
++            name = res.headers.get("X-Wasmarch-User") or ""
++    except OSError:
++        return None
++    return name[:15].encode("ascii") if name.isascii() and name else None
++
++
+ def create_relay_handlers(relay, max_conns=MAX_CONNS, max_conns_per_ip=MAX_CONNS_PER_IP):
+     json_headers = [
+         ("Content-Type", "application/json; charset=utf-8"),
+@@ -440,6 +467,12 @@ def create_relay_handlers(relay, max_conns=MAX_CONNS, max_conns_per_ip=MAX_CONNS
+     async def ws_handler(ws, path=None):
+         req_headers = getattr(ws, "request_headers", None) or getattr(getattr(ws, "request", None), "headers", None)
+         client_ip = _client_ip_from_headers(req_headers, getattr(ws, "remote_address", None))
++        account = None
++        if ACCOUNT_AUTH:
++            account = await asyncio.get_running_loop().run_in_executor(None, account_of, req_headers)
++            if not account:
++                await ws.close(4401, "not logged in")
++                return
+         if relay.conn_count >= max_conns:
+             await ws.close(1013, "server full")
+             return
+@@ -452,7 +485,9 @@ def create_relay_handlers(relay, max_conns=MAX_CONNS, max_conns_per_ip=MAX_CONNS
+                 async for m in ws:
+                     if isinstance(m, bytes):
+                         yield m
+-            await relay.serve(Conn(ws.send, client_ip), frames())
++            conn = Conn(ws.send, client_ip)
++            conn.account = account
++            await relay.serve(conn, frames())
+         finally:
+             rem = relay.ip_conns.get(client_ip, 1) - 1
+             if rem <= 0:
+@@ -523,6 +558,11 @@ def create_relay_handlers(relay, max_conns=MAX_CONNS, max_conns_per_ip=MAX_CONNS
+         if p.endswith("/chat"):
+             qs = urllib.parse.parse_qs(parsed.query)
+             sender = (qs.get("from", ["Player"])[0] or "Player").strip()[:15] or "Player"
++            if ACCOUNT_AUTH:
++                who = await asyncio.get_running_loop().run_in_executor(None, account_of, req_headers)
++                if not who:
++                    return _build_http_response(arg1, http.HTTPStatus.UNAUTHORIZED, json_headers, b"{}")
++                sender = who.decode("ascii")
+             text = (qs.get("text", [""])[0] or "").strip()[:160]
+             if text:
+                 client_ip = _client_ip_from_headers(req_headers, fallback_ip)
+@@ -616,7 +656,7 @@ async def main():
+     try:
+         async with websockets.serve(ws_handler, a.host, a.ws_port, max_size=MAX_FRAME, process_request=process_request,
+                                     ping_interval=20, ping_timeout=10):
+-            tcp = await asyncio.start_server(tcp_handler, a.host, a.tcp_port)
++            tcp = await asyncio.start_server(tcp_handler, "127.0.0.1" if ACCOUNT_AUTH else a.host, a.tcp_port)
+             log.info("relay: ws://%s:%d/relay (browser), tcp %s:%d (native)", a.host, a.ws_port, a.host, a.tcp_port)
+             async with tcp:
+                 await stop.wait()
