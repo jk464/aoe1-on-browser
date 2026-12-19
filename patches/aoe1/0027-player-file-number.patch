@@ -1,0 +1,33 @@
+aoe1: always read the player file game0.nfo (WasmArch, 2026-12-19).
+The game keeps the file's number in the registry, here per browser, and without it takes the first number not in
+use: a browser that was given the account's game0.nfo read the empty game1.nfo and asked for a new player.
+
+diff --git a/src/linux/main.c b/src/linux/main.c
+--- a/src/linux/main.c
++++ b/src/linux/main.c
+@@ -134,6 +134,9 @@
+     snprintf(reg_path, sizeof reg_path, "%s/registry.ini", root);
+     int first_reg = (access(reg_path, F_OK) != 0);
+     hle_reg_load(reg_path);
++    /* the player file is game<N>.nfo; without N the game takes the first one not there, passing over the players the
++     * account brought to this browser (aoe1-on-browser patches/aoe1/0027): always game0.nfo */
++    hle_reg_set_dword(HKLM, AOE_KEY, "Game File Number", 0);
+     widescreen_init();
+     seed_registry(have_disc, first_reg);
+     /* UPatch HD, when the player's setup put it in: the image is EMPIRESX.UPM (UPatch's exe with up.dll inside),
+diff --git a/src/linux/playerkeep.c b/src/linux/playerkeep.c
+--- a/src/linux/playerkeep.c
++++ b/src/linux/playerkeep.c
+@@ -39,7 +39,11 @@
+     uint32_t list = game ? MEM32(game + GAME_PLAYERS) : 0;
+     if (!list) return;
+     uint32_t count = MEM32(list + LIST_COUNT), current = MEM32(list + LIST_CURRENT);
+-    if (list != g_list) { g_list = list, g_count = count, g_current = current; return; }   /* as read from disk */
++    if (list != g_list) {                                   /* as read from disk */
++        g_list = list, g_count = count, g_current = current;
++        fprintf(stderr, "[players] %d read from %s\n", (int)count, (const char *)ADDR(list + LIST_FILE));
++        return;
++    }
+     if (count == g_count && current == g_current) return;
+     g_count = count, g_current = current;
+     if (g_known < 0 && !(g_known = known_exe()))
