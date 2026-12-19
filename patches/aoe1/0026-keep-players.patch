@@ -1,0 +1,118 @@
+aoe1: a player made in the game is kept at once (WasmArch, 2026-12-19).
+The game writes its players and their campaign progress only when it exits or a scenario from the Campaign menu is
+won; a tab is closed instead, so a new player was lost, and with it a loaded saved game's victory. From the host's
+poll hook the game's own write now runs when a player is added, removed or chosen (src/linux/playerkeep.c). UPatch HD's
+exe only.
+
+diff --git a/src/linux/main.c b/src/linux/main.c
+--- a/src/linux/main.c
++++ b/src/linux/main.c
+@@ -37,6 +37,7 @@
+ void qaprobe_install(void);     /* qaprobe.c: test commands from a file (patches/aoe1/0019) */
+ void zoom_install(void);
+ void ainudge_install(void);     /* ainudge.c: a computer player stuck at its population cap gets a House's room (patches/aoe1/0021) */
++void playerkeep_install(void);  /* playerkeep.c: a new player is written at once (patches/aoe1/0026) */
+ void widescreen_init(void);        /* widescreen.c: AOE2_RESOLUTION=WxH custom mode */
+ int  widescreen_base_width(void);
+ 
+@@ -150,6 +151,7 @@
+     qaprobe_install();
+     zoom_install();
+     ainudge_install();
++    playerkeep_install();
+ #ifdef __EMSCRIPTEN__
+     web_input_install();            /* Pointer Lock relative mouse bridge on the game thread */
+ #endif
+diff --git a/tools/native/native.mk b/tools/native/native.mk
+--- a/tools/native/native.mk
++++ b/tools/native/native.mk
+@@ -31,7 +31,7 @@
+ # few symbols the lifted code expects from them come from src/linux/runtime_glue.c.
+ RT_SRC  :=
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/rdpan.c src/linux/qaprobe.c src/linux/ainudge.c src/linux/aigate.c src/linux/zoom.c src/linux/widescreen.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/rdpan.c src/linux/qaprobe.c src/linux/ainudge.c src/linux/playerkeep.c src/linux/aigate.c src/linux/zoom.c src/linux/widescreen.c \
+            src/net/dplay_net.c src/net/net_queue.c src/net/net_native.c
+ 
+ SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_ttf freetype2)
+diff --git a/tools/web/web.mk b/tools/web/web.mk
+--- a/tools/web/web.mk
++++ b/tools/web/web.mk
+@@ -29,7 +29,7 @@
+ $(PC)/win32hle/%.c: $(PC_COPY)/.patched ;
+ .SECONDARY:
+ APP_SRC := src/linux/main.c src/linux/runtime_glue.c src/linux/aoc_shims.c src/linux/win32_gaps.c src/linux/dplay_stub.c src/linux/cdrom.c \
+-           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/rdpan.c src/linux/qaprobe.c src/linux/ainudge.c src/linux/aigate.c src/linux/zoom.c src/linux/widescreen.c src/web/web_fs.c \
++           src/linux/aoc_inflate.c src/linux/ddraw_debug.c src/linux/edit_overlay.c src/linux/mciwnd.c src/linux/cdaudio.c src/linux/upatch.c src/linux/autosave.c src/linux/rdpan.c src/linux/qaprobe.c src/linux/ainudge.c src/linux/playerkeep.c src/linux/aigate.c src/linux/zoom.c src/linux/widescreen.c src/web/web_fs.c \
+            src/net/dplay_net.c src/net/net_queue.c src/web/net_web.c
+ 
+ PORTS   := -sUSE_SDL=2 -sUSE_SDL_TTF=2 -sUSE_FREETYPE=1 -sUSE_ZLIB=1
+diff --git a/src/linux/playerkeep.c b/src/linux/playerkeep.c
+new file mode 100644
+--- /dev/null
++++ b/src/linux/playerkeep.c
+@@ -0,0 +1,64 @@
++/*
++ * playerkeep.c: a player made in the game is on disk at once (aoe1-on-browser patches/aoe1/0026).
++ *
++ * The game keeps its players and how far each got in the campaigns in game<N>.nfo, and writes it in two places only:
++ * when it exits (its own Exit button) and when a campaign scenario started from the Campaign menu is won. A browser
++ * tab is closed or reloaded, not exited: the new player was gone, and a saved campaign game loaded afterwards had no
++ * player to count its victory for.
++ *
++ * So, from the host's poll hook (between two frames, as autosave.c), the game's own write (0x43C8C0, what its exit
++ * calls) runs whenever a player has been added, removed or chosen. UPatch HD's exe only.
++ */
++#include <stdint.h>
++#include <stdio.h>
++
++#include "win32hle.h"
++
++#define GAME_PTR     0x00580E38u      /* the game object */
++#define GAME_PLAYERS 0x4u             /* its list of players */
++#define LIST_CURRENT 0x0u             /* the chosen one, -1: none */
++#define LIST_COUNT   0x4u
++#define LIST_FILE    0x14u            /* char[]: the file it was read from, where the exit writes it */
++#define SAVE_FN      0x0043C8C0u      /* void __thiscall save(const char *file) */
++
++static void (*g_prev_poll)(void);
++static uint32_t g_list, g_count, g_current, g_last_tick;
++static int g_known = -1;
++
++static int known_exe(void) {
++    static const uint8_t code[] = { 0xA1,0xB8,0x0D,0x58,0x00, 0x53,0x55,0x56,0x57, 0x68,0x5C,0x74,0x55,0x00 };
++    for (size_t i = 0; i < sizeof code; i++) if (MEM8(SAVE_FN + i) != code[i]) return 0;
++    return 1;
++}
++
++static void look(void) {
++    uint32_t now = hle_ticks_ms();
++    if (now - g_last_tick < 500) return;
++    g_last_tick = now;
++    uint32_t game = MEM32(GAME_PTR);
++    uint32_t list = game ? MEM32(game + GAME_PLAYERS) : 0;
++    if (!list) return;
++    uint32_t count = MEM32(list + LIST_COUNT), current = MEM32(list + LIST_CURRENT);
++    if (list != g_list) { g_list = list, g_count = count, g_current = current; return; }   /* as read from disk */
++    if (count == g_count && current == g_current) return;
++    g_count = count, g_current = current;
++    if (g_known < 0 && !(g_known = known_exe()))
++        fprintf(stderr, "[players] not kept at once: not the EMPIRESX.EXE it was made for (UPatch HD's)\n");
++    if (!g_known || !MEM8(list + LIST_FILE)) return;
++    uint32_t ecx0 = g_ecx, esp0 = g_esp, arg = list + LIST_FILE;
++    g_ecx = list;
++    hle_call_guest(SAVE_FN, 1, &arg);
++    g_ecx = ecx0, g_esp = esp0;
++    hle_path_changed();
++    fprintf(stderr, "[players] kept: %d\n", (int)count);
++}
++
++static void poll_hook(void) {
++    if (g_prev_poll) g_prev_poll();
++    look();
++}
++
++void playerkeep_install(void) {
++    g_prev_poll = hle_screen_poll_hook;
++    hle_screen_poll_hook = poll_hook;
++}
