@@ -5,7 +5,18 @@
 const HIDE = '#setup, #online-btn, #hud-saves-btn, #hud-invite-btn, #hud-room-pill, #retry-btn, .hud-brand { display: none !important; }';
 const DIR = 'aoe1';
 
+// ] does what F3 (pause) does: the key is handed on as F3, before the port and SDL hear it. F3 itself is untouched.
+function bracketIsF3(e) {
+  if (e.code !== 'BracketRight' || e.ctrlKey || e.altKey || e.metaKey) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  e.target.dispatchEvent(new KeyboardEvent(e.type, { key: 'F3', code: 'F3', keyCode: 114, which: 114,
+    shiftKey: e.shiftKey, repeat: e.repeat, bubbles: true, cancelable: true }));
+}
+
 export async function start(ctx) {
+  // before page.js and the game add their own listeners
+  for (const type of ['keydown', 'keyup']) addEventListener(type, bracketIsF3, true);
   const o = ctx.options;
   const keep = (key, value) => localStorage.setItem(key, String(value));
   keep('aoe2.player', ctx.user);

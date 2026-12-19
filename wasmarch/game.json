@@ -6,7 +6,7 @@
  "info": "The first Age of Empires with its expansion: lead a civilisation from the Stone Age to the Iron Age. The original program, recompiled to run in the browser, with UPatch HD's widescreen.",
  "controller": false,
  "controllerNote": "No controller support: this game is played with a mouse and keyboard.",
- "keys": [["Click", "Lock the mouse (Esc releases it)"], ["Wheel", "Zoom the map"], ["Right-drag", "Move the map"], ["F11 or Alt+Enter", "Full screen"], ["F3", "Pause"]],
+ "keys": [["Click", "Lock the mouse (Esc releases it)"], ["Wheel", "Zoom the map"], ["Right-drag", "Move the map"], ["F11 or Alt+Enter", "Full screen"], ["F3 or ]", "Pause"]],
  "igdb_slug": "age-of-empires-the-rise-of-rome",
  "steamgriddb_id": 34247,
  "online": {"relay": "relay"},
