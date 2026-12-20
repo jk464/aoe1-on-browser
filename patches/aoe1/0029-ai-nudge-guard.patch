@@ -1,0 +1,54 @@
+aoe1: the AI nudge follows only pointers inside the guest memory (WasmArch, 2026-12-20).
+A restart rebuilds the world while the nudge reads it; a half-built player list gave "index out of bounds" and the game died.
+
+diff --git a/src/linux/ainudge.c b/src/linux/ainudge.c
+--- a/src/linux/ainudge.c
++++ b/src/linux/ainudge.c
+@@ -51,9 +51,20 @@
+     return 1;
+ }
+ 
++/* A restart or a load tears the world down and builds it again while this runs: a pointer read half way is garbage, and
++ * reading through it traps ("index out of bounds") in the browser. Only follow what lies inside the guest's memory. */
++static int ok(uint32_t p, uint32_t len) {
++    if (p < 0x10000u || p > 0xFFFF0000u) return 0;
++#ifdef __EMSCRIPTEN__
++    return (uint64_t)ADDR(p) + len <= (uint64_t)__builtin_wasm_memory_size(0) * 65536u;
++#else
++    return 1;
++#endif
++}
++
+ static float *attrs_of(uint32_t player) {
+     uint32_t a = MEM32(player + PLAYER_ATTRS);
+-    return a ? (float *)ADDR(a) : NULL;
++    return a && ok(a, 4 * (A_POP + 1)) ? (float *)ADDR(a) : NULL;
+ }
+ 
+ static void look(void) {
+@@ -63,7 +74,7 @@
+     uint32_t game = MEM32(GAME_PTR);
+     if (!game || MEM32(game + GAME_MODE) != 4 || MEM8(game + GAME_SINGLE) != 1) return;
+     uint32_t world = MEM32(game + GAME_WORLD);
+-    if (!world) return;
++    if (!ok(world, WORLD_PLAYERS + 4)) return;
+     if (g_known < 0 && !(g_known = known_exe()))
+         fprintf(stderr, "[ainudge] off: not the EMPIRESX.EXE it was made for (UPatch HD's)\n");
+     if (!g_known) return;
+@@ -75,11 +86,13 @@
+     uint32_t list = MEM32(world + WORLD_PLAYERS);
+     int n = (int16_t)MEM16(world + WORLD_NPLAYERS);      /* past it the array holds whatever was there before */
+     if (n > MAX_PLAYERS) n = MAX_PLAYERS;
+-    if (!list || n < 3) return;                          /* no computer player */
+-    uint32_t vt = MEM32(MEM32(list + 4));                /* what a player's first word is: the same for every one */
++    if (n < 3 || !ok(list, 4 * MAX_PLAYERS)) return;     /* no computer player */
++    uint32_t p1 = MEM32(list + 4);
++    if (!ok(p1, 4)) return;
++    uint32_t vt = MEM32(p1);                /* what a player's first word is: the same for every one */
+     for (int i = 2; i < n; i++) {              /* 0 is Gaia, 1 the human player */
+         uint32_t p = MEM32(list + 4 * i);
+-        if (!p || MEM32(p) != vt) break;
++        if (!ok(p, PLAYER_ATTRS + 4) || MEM32(p) != vt) break;
+         float *at = attrs_of(p);
+         if (!at) continue;
+         if (at[A_POP] < 1 || at[A_HEADROOM] > 0) { g_since[i] = 0; continue; }   /* dead, or has room */
