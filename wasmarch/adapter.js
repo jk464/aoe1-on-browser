@@ -5,6 +5,14 @@
 const HIDE = '#setup, #online-btn, #hud-saves-btn, #hud-invite-btn, #hud-room-pill, #retry-btn, .hud-brand { display: none !important; }';
 const DIR = 'aoe1';
 
+// the controller (WasmArch's rts-pad.js): the game's keys, and where its command buttons and minimap are
+const PAD = {
+  keys: { up: ['.', 'Period', 190], down: ['h', 'KeyH', 72], left: [',', 'Comma', 188], right: null, menu: ['F10', 'F10', 121] },
+  commands: (w, h) => ({ x: 163, y: h - 92, dx: 54, dy: 58, cols: 6, rows: 2 }),
+  minimap: (w, h) => ({ x: w - 119, y: h - 66 }),
+  zoomReset: () => window.setZoom?.(1),
+};
+
 // ] does what F3 (pause) does: the key is handed on as F3, before the port and SDL hear it. F3 itself is untouched.
 function bracketIsF3(e) {
   if (e.code !== 'BracketRight' || e.ctrlKey || e.altKey || e.metaKey) return;
@@ -48,6 +56,10 @@ export async function start(ctx) {
   script.src = 'page.js';
   script.onerror = () => ctx.exit('Could not load the game’s page.');
   document.body.append(script);
+  if (Number(o.controller ?? 1)) {
+    const { rtsPad } = await import('/rts-pad.js');
+    rtsPad(document.getElementById('canvas'), PAD, Number(o.padspeed) || 100);
+  }
 
   const stored = (key) => Number(localStorage.getItem(key));
   return {
