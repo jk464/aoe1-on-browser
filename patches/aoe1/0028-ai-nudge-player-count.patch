@@ -1,0 +1,29 @@
+aoe1: the AI nudge stops at the game's count of players (WasmArch, 2026-12-20).
+It walked all nine places and followed whatever lay past the last player: a game froze with "index out of bounds".
+The count is the short at world+0x3C, as the game's own loops use it (0x41B103).
+
+diff --git a/src/linux/ainudge.c b/src/linux/ainudge.c
+--- a/src/linux/ainudge.c
++++ b/src/linux/ainudge.c
+@@ -27,6 +27,7 @@
+ #define GAME_WORLD   0x3F4u
+ #define GAME_SINGLE  0x97Du           /* byte: 1 in single player */
+ #define WORLD_TIME   0x4u             /* ms of game time */
++#define WORLD_NPLAYERS 0x3Cu          /* short: how many there are, Gaia too */
+ #define WORLD_PLAYERS 0x40u           /* pointer to the players, slot 0 Gaia, slot 1 the player */
+ #define PLAYER_ATTRS 0x50u            /* pointer to the player's attributes (floats) */
+ #define SAVE_FN      0x0051E0C0u
+@@ -72,9 +73,11 @@
+     g_world = world, g_world_time = t;
+     if (!moved) return;
+     uint32_t list = MEM32(world + WORLD_PLAYERS);
+-    if (!list) return;
++    int n = (int16_t)MEM16(world + WORLD_NPLAYERS);      /* past it the array holds whatever was there before */
++    if (n > MAX_PLAYERS) n = MAX_PLAYERS;
++    if (!list || n < 3) return;                          /* no computer player */
+     uint32_t vt = MEM32(MEM32(list + 4));                /* what a player's first word is: the same for every one */
+-    for (int i = 2; i < MAX_PLAYERS; i++) {              /* 0 is Gaia, 1 the human player */
++    for (int i = 2; i < n; i++) {              /* 0 is Gaia, 1 the human player */
+         uint32_t p = MEM32(list + 4 * i);
+         if (!p || MEM32(p) != vt) break;
+         float *at = attrs_of(p);
