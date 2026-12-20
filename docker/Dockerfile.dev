@@ -1,0 +1,3 @@
+# aoe1-dev: aoe1-base plus what the headless test harness needs (tools/aoe1-qa/qa.sh).
+FROM aoe1-base:latest
+RUN apt-get update && apt-get install -y --no-install-recommends xvfb xauth xdotool imagemagick gdb procps clang && rm -rf /var/lib/apt/lists/*

@@ -63,7 +63,8 @@ put a login in front before opening it to anyone else. Away from `localhost`, br
   aoe2-on-browser at the revision the patches are made against, patches it and builds it in Docker
 - `patches/aoe1/`: the changes to aoe2-on-browser, each with its reason at the top
 - `docker/`: the toolchain and Wine images, and the steps `setup.sh` runs in them
-- `docs/notes.md`: how it works and what was found on the way
+- `docs/notes.md`: how it works and what was found on the way; `docs/history.md`: the dated build log
+- `tools/`: the headless test harness and Ghidra decompile script (`docs/qa.md`), and an `empires.dat` editor
 
 ## Licences
 
